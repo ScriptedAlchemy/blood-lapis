@@ -1,0 +1,55 @@
+namespace example
+
+const S: u64 = 1_000_000_000
+
+/// Draws the counter and reports the frame as shown at `at`, as `main` and the window do.
+fn show(mut h: lapis_ui.Host<Msg>, mut c: Counter, at: u64) -> Vec<u8> needs { lapis_ui.Ink } {
+    let frame = h.frame(c)
+    h.sent()
+    let _ = h.event(mut c, lapis.Event { kind: lapis.PRESENTED, sequence: 1, stamp: at })
+    frame
+}
+
+/// Presses a control at `at` and lets it go a little later.
+fn press(mut h: lapis_ui.Host<Msg>, mut c: Counter, down: u16, at: u64) needs { lapis_ui.Ink } {
+    let _ = h.event(mut c, lapis.Event { kind: lapis.INPUT, flags: down, sequence: 1, stamp: at })
+    let _ = h.event(mut c, lapis.Event { kind: lapis.INPUT, flags: down + 1, sequence: 2, stamp: at + 1 })
+}
+
+test "clearing takes a fresh press on the question" {
+    provide { lapis_ui.Ink } {
+        let h = open_host()
+        defer h.close()
+        let c = Counter {}
+        let _ = show(mut h, mut c, S)
+        press(mut h, mut c, lapis.SELECT_DOWN, 2 * S)
+        press(mut h, mut c, lapis.SELECT_DOWN, 2 * S + 10)
+        assert c.count == 2
+        press(mut h, mut c, lapis.SENSOR_DOWN, 3 * S)
+        assert c.asking
+        // The question is not on the screen yet.
+        press(mut h, mut c, lapis.SELECT_DOWN, 4 * S)
+        assert c.count == 2
+        let _ = show(mut h, mut c, 5 * S)
+        // It has been there for less than 600 ms.
+        press(mut h, mut c, lapis.SELECT_DOWN, 5 * S + lapis_ui.SETTLE_NS - 1)
+        assert c.count == 2
+        press(mut h, mut c, lapis.SELECT_DOWN, 5 * S + lapis_ui.SETTLE_NS)
+        assert c.count == 0 && !c.asking
+    }
+}
+
+/// `COUNTER_FRAMES=DIR blood test -k "both screens"` also writes each screen as a PNG.
+test "both screens fit and say what the controls do" {
+    provide { lapis_ui.Ink, std.sys.Host } {
+        let h = open_host()
+        defer h.close()
+        let dir = std.os.env("COUNTER_FRAMES") ?? ""
+        for (name, c) in [("count", Counter { count: 1234567 }), ("clear", Counter { count: 1234567, asking: true })] {
+            let frame = h.frame(c)
+            assert std.text.join(h.faults(), "\n") == ""
+            assert h.words().contains("Clear")
+            if !dir.is_empty() { std.sys.Fs.write("$dir/$name.png", lapis_ui.png(frame))? }
+        }
+    }
+}

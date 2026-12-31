@@ -1,0 +1,313 @@
+namespace lapis_ui
+
+const S: u64 = 1_000_000_000
+
+@derive(Copy, Eq, Show)
+enum Place { Home, Ask, Live, Paused, List, Pages }
+@derive(Copy, Eq, Show)
+enum Say { Ask, Agree, Stop, Back, List, Next, First, Second, Third }
+
+/// A small app with every kind of control.
+struct Demo { place: Place = .Home, asks: u64 = 0, page: u64 = 0, row: str = "" }
+
+fn Demo.hear(mut d: Demo, say: Say) {
+    match say {
+        .Ask => { d.place = .Ask; d.asks += 1 }
+        .Agree => d.place = .Live
+        .Stop => d.place = .Paused
+        .Back => d.place = .Home
+        .List => d.place = .List
+        .Next => d.page += 1
+        _ => { d.row = "$say"; d.place = .Home }
+    }
+}
+
+fn does(word: str, send: Say, rule: Rule) -> Does<Say> { Does<Say> { word: word.clone(), send, rule } }
+
+fn Demo.controls(d: Demo) -> Controls<Say> {
+    match d.place {
+        .Home => Controls<Say> { side: .Some(does("Start", .Ask, .Tap)), click: .Does(does("Start", .Ask, .Tap)), right: .Some(Say.List) }
+        .Ask => Controls<Say> { side: .Some(does("Agree", .Agree, .Agree)), back: .Some(does("Cancel", .Back, .Tap)) }
+        .Live => Controls<Say> { side: .Some(does("Stop", .Stop, .Stop)), back: .Some(does("Stop", .Stop, .Tap)) }
+        .Paused => Controls<Say> {}
+        .List => Controls<Say> { back: .Some(does("Back", .Back, .Tap)), click: .Choose("Choose") }
+        .Pages => Controls<Say> { click: .Does(does("More", .Next, .Again)) }
+    }
+}
+
+impl Screens<Say> for Demo {
+    fn name(d: Demo) -> str { "${d.place} ${d.asks} ${d.page}" }
+    fn on(mut d: Demo, say: Say) { d.hear(say) }
+    fn draw(d: Demo, fonts: Fonts, mut v: ui.View<Say>) {
+        v.col("page", ui.Box { w: px(400.0), h: px(240.0), pad: ui.Insets { top: 20.0 } }) { mut v =>
+            v.col("body", ui.Box { h: px(168.0), gap: 4.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                if d.place == .List {
+                    v.button("first", "First", Say.First)
+                    v.button("second", "Second", Say.Second)
+                    v.button("third", "Third", Say.Third)
+                } else { line(mut v, "page", "Page ${d.page}", .Fill, Type { size: 18.0, h: 24.0 }) }
+            }
+            legend(mut v, d.controls())
+        }
+    }
+}
+
+fn sizes() -> Vec<ui.Font> { [ui.Font.sized(18.0, ui.FACE_BOLD), ui.Font.sized(18.0, ui.FACE_REGULAR), ui.Font.sized(13.0, ui.FACE_REGULAR)] }
+
+struct Rig { host: Host<Say>, demo: Demo = Demo {} }
+
+fn Rig.open(place: Place) -> Rig needs { Ink } {
+    let r = Rig { host: Host.open<Say>(sizes()), demo: Demo { place } }
+    r.show(S)
+    r
+}
+fn Rig.show(mut r: Rig, stamp: u64) needs { Ink } {
+    let _ = r.host.frame(r.demo)
+    r.host.sent()
+    r.event(lapis.Event { kind: lapis.PRESENTED, sequence: 1, stamp })
+}
+fn Rig.event(mut r: Rig, e: lapis.Event) needs { Ink } { let _ = r.host.event(mut r.demo, e) }
+/// Back is an event of its own, not an input code.
+const GO_BACK: u16 = 512
+fn Rig.press(mut r: Rig, code: u16, stamp: u64) needs { Ink } {
+    r.event(if code == GO_BACK { lapis.Event { kind: lapis.BACK, stamp } } else { lapis.Event { kind: lapis.INPUT, flags: code, sequence: 1, stamp } })
+}
+fn Rig.tap(mut r: Rig, down: u16, stamp: u64) needs { Ink } { r.press(down, stamp); r.press(down + 1, stamp + 1) }
+
+test "a side press asks, a fresh one agrees, and the next stops" {
+    provide { Ink } {
+        let r = Rig.open(.Home)
+        defer r.host.close()
+        r.tap(lapis.SELECT_DOWN, 2 * S)
+        assert r.demo.place == .Ask
+        r.show(3 * S)
+        r.tap(lapis.SELECT_DOWN, 4 * S)
+        assert r.demo.place == .Live
+        r.tap(lapis.SELECT_DOWN, 4 * S + 5)
+        assert r.demo.place == .Paused
+    }
+}
+
+test "only a press that went down on the presented prompt agrees" {
+    provide { Ink } {
+        let r = Rig.open(.Home)
+        defer r.host.close()
+        r.tap(lapis.SELECT_DOWN, 2 * S)
+        // Not presented yet.
+        r.tap(lapis.SELECT_DOWN, 3 * S)
+        assert r.demo.place == .Ask
+        r.press(lapis.SELECT_DOWN, 3 * S + 2)
+        r.show(4 * S)
+        // Released on the prompt, but pressed before it.
+        r.press(lapis.SELECT_UP, 5 * S)
+        assert r.demo.place == .Ask
+        // The second click of a double click comes too soon, even after a swipe.
+        r.press(lapis.SWIPE_UP, 4 * S + 1)
+        r.press(lapis.SELECT_DOWN, 4 * S + 100_000_000)
+        r.press(lapis.SELECT_UP, 5 * S)
+        assert r.demo.place == .Ask
+        // The sensor cannot be finished by the side button, and has no meaning of its own here.
+        r.press(lapis.SENSOR_DOWN, 6 * S)
+        r.press(lapis.SELECT_UP, 6 * S + 1)
+        r.tap(lapis.SENSOR_DOWN, 6 * S + 2)
+        assert r.demo.place == .Ask
+        // Something else took the controls while the button was down.
+        r.press(lapis.SELECT_DOWN, 7 * S)
+        r.press(lapis.SELECT_UP | lapis.CANCELED, 7 * S + 1)
+        r.press(lapis.SELECT_UP, 7 * S + 2)
+        assert r.demo.place == .Ask
+        // An event between the two went missing.
+        r.press(lapis.SELECT_DOWN, 7 * S + 3)
+        r.event(lapis.Event { kind: lapis.INPUT, flags: lapis.SELECT_UP, sequence: 3, stamp: 7 * S + 4, gap: true })
+        assert r.demo.place == .Ask
+        // The app says that something the prompt names changed.
+        r.press(lapis.SELECT_DOWN, 7 * S + 5)
+        r.host.release()
+        r.press(lapis.SELECT_UP, 7 * S + 6)
+        assert r.demo.place == .Ask
+        // A redraw of the same prompt keeps an honest press.
+        r.press(lapis.SELECT_DOWN, 8 * S)
+        r.show(8 * S + 1)
+        r.press(lapis.SELECT_UP, 8 * S + 2)
+        assert r.demo.place == .Live
+    }
+}
+
+test "any event ends a press, so a later release alone never agrees" {
+    provide { Ink } {
+        let r = Rig.open(.Ask)
+        defer r.host.close()
+        // The first is a release stamped before the prompt was shown.
+        for between in [(lapis.SELECT_UP, S - 1), (lapis.SENSOR_UP, 3 * S), (lapis.SWIPE_LEFT, 3 * S), (lapis.SELECT_UP | lapis.CANCELED, 3 * S), (GO_BACK, 3 * S)] {
+            r.press(lapis.SELECT_DOWN, 3 * S)
+            r.press(between.0, between.1)
+            if r.demo.place == .Home { r.demo.place = .Ask }
+            r.press(lapis.SELECT_UP, 3 * S + 1)
+            assert r.demo.place == .Ask
+        }
+        // The prompt gives way to another screen and comes back while the button is down.
+        r.press(lapis.SELECT_DOWN, 3 * S)
+        r.demo.place = .Home
+        r.show(4 * S)
+        r.demo.place = .Ask
+        r.show(5 * S)
+        r.press(lapis.SELECT_UP, 6 * S)
+        assert r.demo.place == .Ask
+        r.tap(lapis.SELECT_DOWN, 6 * S + 1)
+        assert r.demo.place == .Live
+    }
+}
+
+test "a prompt that never reached the glass cannot be agreed to" {
+    provide { Ink } {
+        let r = Rig.open(.Home)
+        defer r.host.close()
+        r.demo.place = .Ask
+        let _ = r.host.frame(r.demo)
+        r.host.sent()
+        r.event(lapis.Event { kind: lapis.DROPPED, flags: 1, sequence: 1 })
+        r.tap(lapis.SELECT_DOWN, 5 * S)
+        assert r.demo.place == .Ask
+        // Lapis asks again, and this time it is shown.
+        r.show(6 * S)
+        r.tap(lapis.SELECT_DOWN, 7 * S)
+        assert r.demo.place == .Live
+    }
+}
+
+test "a press held from one prompt cannot agree to the next" {
+    provide { Ink } {
+        let r = Rig.open(.Ask)
+        defer r.host.close()
+        r.press(lapis.SELECT_DOWN, 2 * S)
+        r.demo.hear(.Back)
+        r.show(3 * S)
+        r.demo.hear(.Ask)
+        r.show(4 * S)
+        r.press(lapis.SELECT_UP, 5 * S)
+        assert r.demo.place == .Ask
+        // The same prompt, shown again after the app was away.
+        r.press(lapis.SELECT_DOWN, 6 * S)
+        r.event(lapis.Event { kind: lapis.VISIBLE })
+        r.show(7 * S)
+        r.press(lapis.SELECT_UP, 8 * S)
+        assert r.demo.place == .Ask
+    }
+}
+
+test "stopping works on a screen that was never drawn, and Back does too" {
+    provide { Ink } {
+        for code in [lapis.SELECT_UP, GO_BACK] {
+            let r = Rig { host: Host.open<Say>(sizes()), demo: Demo { place: .Live } }
+            defer r.host.close()
+            r.press(code, 0)
+            assert r.demo.place == .Paused
+            r.press(GO_BACK, 1)
+            assert r.demo.place == .Paused
+        }
+    }
+}
+
+test "a double click goes no further, but pages turn as fast as people press" {
+    provide { Ink } {
+        let r = Rig.open(.Home)
+        defer r.host.close()
+        r.press(lapis.SWIPE_RIGHT, 2 * S)
+        r.show(2 * S)
+        assert r.demo.place == .List
+        r.tap(lapis.SENSOR_DOWN, 2 * S + 1)
+        assert r.demo.row == "Say.First" && r.demo.place == .Home
+        r.show(3 * S)
+        r.tap(lapis.SENSOR_DOWN, 3 * S + 200_000_000)
+        assert r.demo.place == .Home
+        r.tap(lapis.SENSOR_DOWN, 4 * S)
+        assert r.demo.place == .Ask
+        r.demo.place = .Pages
+        r.show(5 * S)
+        r.tap(lapis.SENSOR_DOWN, 6 * S)
+        r.show(6 * S + 10)
+        r.tap(lapis.SENSOR_DOWN, 6 * S + 20)
+        assert r.demo.page == 2
+    }
+}
+
+/// Whether the pixel just inside the left end of the button named `key` is ink.
+fn Rig.dark(r: Rig, frame: Vec<u8>, key: str) -> bool {
+    let .Some(at) = r.host.scene.rect_of(ui.key("page").child("body").child(key)) else { return false }
+    let (x, y) = (at.x.to_u64() + 2, at.y.to_u64() + 3)
+    frame[y * 50 + x / 8] & (128u8 >> (x % 8).to_u8()) == 0
+}
+
+test "a list starts at its first button, swipes move, and a click presses the one in focus" {
+    provide { Ink } {
+        let r = Rig.open(.List)
+        defer r.host.close()
+        let first = r.host.frame(r.demo)
+        assert r.dark(first, "first") && !r.dark(first, "second") && !r.dark(first, "third")
+        r.press(lapis.SWIPE_UP, 2 * S)
+        // The move has not been seen yet, so a click would be a guess.
+        r.tap(lapis.SENSOR_DOWN, 2 * S + 1)
+        assert r.demo.place == .List
+        r.show(3 * S)
+        let last = r.host.frame(r.demo)
+        assert !r.dark(last, "first") && r.dark(last, "third")
+        r.tap(lapis.SENSOR_DOWN, 4 * S)
+        assert r.demo.row == "Say.Third"
+        // The next list starts over.
+        r.show(5 * S)
+        r.demo.place = .List
+        r.show(6 * S)
+        assert r.dark(r.host.frame(r.demo), "first")
+    }
+}
+
+test "the frame says whether Lapis should pass Back on" {
+    provide { Ink } {
+        for place in [Place.Home, Place.Ask, Place.Live, Place.List] {
+            let r = Rig.open(place)
+            defer r.host.close()
+            assert r.host.takes_back() == (place != .Home) && !r.host.stale(r.demo)
+            r.demo.page += 1
+            assert r.host.stale(r.demo)
+        }
+    }
+}
+
+test "leftmost pixel is the high bit, and paper is 1" {
+    let pixels = Vec.filled<u8>(96000, 0)
+    pixels[0] = 255
+    pixels[95999] = 255
+    let bits = pack(pixels)
+    assert bits.len() == 12000 && bits[0] == 128 && bits[11999] == 1 && bits[1] == 0
+}
+
+test "what layout measures is what Cairo draws" {
+    provide { Ink } {
+        let c = Canvas.open()
+        defer c.close()
+        let f = Fonts.open(sizes())
+        for text in ["Every setting stays until you change it.", "AVATAR To. fi ffl WAVE", "… 3 h 15 min", "naïve café", "今天晚上 ok, café？", "ひらがな、한국어 「A」"] {
+            let _ = f.learn(c.ctx, text)
+            for font in sizes() {
+                f.select(c.ctx, f.index(font, is_wide(text)))
+                assert std.f32.abs(f.width(text, font) - drawn_width(c.ctx, text)) < 0.05
+            }
+        }
+    }
+}
+
+test "lines break at spaces, long words are split, and Chinese never starts a line with a comma" {
+    provide { Ink } {
+        let c = Canvas.open()
+        defer c.close()
+        let f = Fonts.open(sizes())
+        let font = ui.Font.sized(18.0, ui.FACE_REGULAR)
+        assert f.wrap("one two three", f.width("one two", font) + 1.0, font) == ["one two", "three"]
+        assert f.wrap("abcdefgh", f.width("abcd", font) + 1.0, font) == ["abcd", "efgh"]
+        let text = "几点吃饭，好"
+        let _ = f.learn(c.ctx, text)
+        assert f.wrap(text, f.width("几点吃饭", font) + 1.0, font) == ["几点吃", "饭，好"]
+        assert f.fit("Thermometer", f.width("Therm...", font) + 0.5, font) == "Therm..."
+        assert f.fit("Wide", 1.0, font) == "W..."
+    }
+}

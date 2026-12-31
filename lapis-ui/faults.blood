@@ -1,0 +1,27 @@
+namespace lapis_ui
+
+/// What is wrong with the last frame drawn: parts that overlap, spill over or are too faint, by the
+/// toolkit's own lints, words wider than their box, and anything this screen cannot draw. For tests,
+/// which should run it over every screen with its longest words.
+pub fn Host.faults<Msg>(h: Host<Msg>) -> Vec<str> {
+    let found = ui.lint_layout(h.scene, ui.LayoutLintConfig { theme: THEME, check_text_below_6pt: true })
+    ui.lint_contrast(h.scene, ui.ContrastConfig { theme: THEME }, mut found)
+    let out = ["${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}, against ${f.target_rect.x},${f.target_rect.y} ${f.target_rect.w}x${f.target_rect.h}" for f in found]
+    if h.sheet.undrawn() > 0 { out.push("${h.sheet.undrawn()} marks have no form on this screen") }
+    let d = h.scene.slab.v.decl
+    for i in 0..d.len() {
+        let (from, len) = (d.text_at[i].to_u64(), d.text_len[i].to_u64())
+        let .Some(at) = h.scene.rect_of(d.id[i]) else { continue }
+        if len == 0 { continue }
+        let words = d.bytes.view_of()[from..from + len]
+        let over = h.fonts.width(words, d.styles[d.style[i].to_u64()].font) - at.w
+        if over > 0.5 { out.push("\"${std.text.from_utf8_lossy(words)}\" is $over px wider than its box") }
+    }
+    out
+}
+
+/// The words on the last frame drawn, in drawing order. For tests.
+pub fn Host.words<Msg>(h: Host<Msg>) -> str {
+    let all = h.sheet.text.view_of()
+    std.text.join([std.text.from_utf8_lossy(all[r.byte_off.to_u64()..r.byte_off.to_u64() + r.byte_len.to_u64()]) for r in h.sheet.fb.runs], " | ")
+}

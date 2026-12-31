@@ -1,0 +1,22 @@
+/// `pkg/ui` on the Lapis One: a headless scene drawn with Cairo into the packed 400x240 1-bit frame,
+/// and the side button, Back and the round sensor as keys.
+Package {
+    name: "lapis_ui"
+    version: "0.1.0"
+    toolchain: "0.0.28"
+    // For `lapis`, which can start busctl. Nothing in this package starts a process.
+    caps: [.Process]
+    test_caps: [.Env, .Fs, .Stdio]
+    ffi: Ffi {
+        symbols: ["cairo_*", "memcpy"]
+        macos: Link { libs: ["cairo"], ld_flags: ["-L/opt/homebrew/lib"] }
+        linux: Link { libs: ["cairo"] }
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.tokens", source: .Blood },
+        // Window events. A fetched package cannot name the package at the root of its own repository, so
+        // this pins a revision of it. An app has to use the same one.
+        Dep { name: "lapis", source: .Git { url: "https://github.com/ScriptedAlchemy/blood-lapis.git", rev: "0b30bae36f17605798f72fdd675c46894ea923cc" }, caps: [.Process], allow_ffi: true },
+    ]
+}

@@ -1,0 +1,35 @@
+/// The theme of a 1-bit screen. `ui.tokens.Theme` has only `Dark` and `Light`, so screens draw with
+/// `THEME` and its greys become ink or paper here, by what each one is for:
+/// - text, lines and borders are ink, however faint, unless they are white;
+/// - a dark fill is ink, and white is paper;
+/// - a light fill or a tint has no shade here, so its edge is drawn instead.
+namespace lapis_ui
+
+/// Pass this to every `ui.kit` control.
+pub const THEME: ui.tokens.Theme = ui.tokens.Theme.Light
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Nothing, Ink, Paper, Edge }
+
+pub fn ink() -> ui.Color { ui.Color.srgb(0, 0, 0, 1.0) }
+pub fn paper() -> ui.Color { ui.Color.srgb(255, 255, 255, 1.0) }
+
+/// How light a linear premultiplied color is over paper, from 0 to 1, or none when it is clear.
+fn lightness(c: simd<f16, 4>) -> Option<f32> {
+    let v = std.simd.f16x4.to_array(c)
+    let a = v[3].to_f32()
+    if !(a > 0.02) { return .None }
+    let y = 0.2126 * v[0].to_f32() + 0.7152 * v[1].to_f32() + 0.0722 * v[2].to_f32() + 1.0 - a
+    .Some(ui.linear_to_srgb_u8(y).to_f32() / 255.0)
+}
+
+fn line_tone(c: simd<f16, 4>) -> Tone {
+    let .Some(l) = lightness(c) else { return .Nothing }
+    if l > 0.98 { .Paper } else { .Ink }
+}
+
+fn fill_tone(c: simd<f16, 4>, w: f64, h: f64) -> Tone {
+    if w <= 2.0 || h <= 2.0 { return line_tone(c) }
+    let .Some(l) = lightness(c) else { return .Nothing }
+    if l > 0.98 { .Paper } else if l < 0.5 { .Ink } else { .Edge }
+}

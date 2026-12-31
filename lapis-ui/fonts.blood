@@ -1,0 +1,245 @@
+/// Text measurement with Cairo's own widths. `ui.engine.TextSystem` methods are pure, so layout
+/// cannot call Cairo; `Fonts` asks Cairo for every letter's advance once and layout adds them up.
+/// Cairo's `show_text` does the same sum with no kerning, so what is measured is what is drawn.
+namespace lapis_ui
+
+struct Face {
+    size: f32
+    bold: bool
+    wide: bool
+    ascent: f32 = 0.0
+    descent: f32 = 0.0
+    /// The wide family is slow to measure and rarely needed, so all its letters are in `more`.
+    ascii: Vec<f32> = []
+    more: Map<u32, f32> = Map.new()
+}
+
+/// `wide` is where the faces of the wide family start, once a text has needed them.
+pub struct Fonts { family: str, wide_family: str, faces: Vec<Face> = [], wide: Option<u64> = .None }
+
+/// One line of a longer text: it ends at byte `end`, and the next one starts at `next`.
+@derive(Copy, Eq)
+struct Line { end: u64, next: u64, w: f32 }
+
+/// Chinese, Japanese and Korean text is set whole in the wide family.
+fn is_wide(b: [u8]) -> bool {
+    let i: u64 = 0
+    while i < b.len() {
+        let (c, n) = ui.utf8_scalar(b, i, b.len())
+        if c > 0x2FFF { return true }
+        i += n
+    }
+    false
+}
+
+/// Han, kana and full-width forms are exactly as wide as the text is high. Hangul is not: the
+/// device's font draws it narrower, so it is measured like any other letter.
+fn is_square(c: u32) -> bool { c >= 0x3000 && c < 0xA4D0 || c >= 0xFF01 && c < 0xFF61 }
+
+/// Chinese and Japanese never start a line with these.
+fn hangs(c: u32) -> bool {
+    c == 0xFF0C || c == 0x3002 || c == 0xFF01 || c == 0xFF1F || c == 0x3001 || c == 0xFF1B || c == 0xFF1A
+        || c == 0xFF09 || c == 0x300D || c == 0x300F
+}
+
+fn is_bold(font: ui.Font) -> bool { font.face == ui.FACE_BOLD || font.face == ui.FACE_SEMIBOLD || font.face == ui.FACE_MEDIUM }
+
+/// Measures the letters of every size and weight the screens use. Any other size is measured as
+/// the nearest one here, so list them all.
+pub fn Fonts.open(sizes: [ui.Font]) -> Fonts needs { Ink } {
+    let mac = std.os.target() is .MacOs
+    // Arial has Liberation Sans's letter widths.
+    let f = Fonts {
+        family: if mac { "Arial" } else { "Liberation Sans" }
+        wide_family: if mac { "PingFang SC" } else { "Noto Sans CJK SC" }
+    }
+    let c = Canvas.open()
+    defer c.close()
+    for font in sizes {
+        f.faces.push(Face { size: font.effective_pt(), bold: is_bold(font), wide: false })
+        f.load(c.ctx, f.faces.len() - 1)
+    }
+    f
+}
+
+/// Sets loaded face `k` on `ctx`. Drawing goes through here too, so it uses the size measured.
+fn Fonts.select(f: Fonts, ctx: u64, k: u64) needs { Ink } {
+    let face = f.faces[k]
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(if face.wide { f.wide_family.clone() } else { f.family.clone() }) catch {
+            std.Malformed { .. } => return
+        }
+        Ink.font(ctx, name, 0, if face.bold { 1 } else { 0 })
+        Ink.size(ctx, face.size.to_f64())
+    }
+}
+
+fn drawn_width(ctx: u64, text: str) -> f32 needs { Ink } {
+    provide { std.mem.Arena } {
+        let s = std.ffi.CStr.from_str(text) catch { std.Malformed { .. } => return 0.0 }
+        let e = Vec.filled<f64>(6, 0.0)
+        Ink.extents(ctx, s, mut e)
+        e[4].to_f32()
+    }
+}
+
+priv fn Fonts.load(mut f: Fonts, ctx: u64, k: u64) needs { Ink } {
+    f.select(ctx, k)
+    let e = Vec.filled<f64>(5, 0.0)
+    Ink.font_extents(ctx, mut e)
+    f.faces[k].ascent = e[0].to_f32()
+    f.faces[k].descent = e[1].to_f32()
+    if !f.faces[k].wide { for c: u32 in 32..127 { f.faces[k].ascii.push(drawn_width(ctx, std.text.from_scalar(c))) } }
+}
+
+/// Measures the letters of one text that nobody has measured yet. True if there were any, so a layout
+/// that used them has to be done again.
+fn Fonts.learn(mut f: Fonts, ctx: u64, text: [u8]) -> bool needs { Ink } {
+    let wide = is_wide(text)
+    let first = if !wide { 0u64 } else { f.wide ?? f.faces.len() }
+    let started = wide && f.wide.is_none()
+    if started {
+        f.wide = .Some(first)
+        for k in 0..first {
+            f.faces.push(Face { size: f.faces[k].size, bold: f.faces[k].bold, wide: true })
+            f.load(ctx, f.faces.len() - 1)
+        }
+    }
+    let fresh: Vec<u32> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let (c, n) = ui.utf8_scalar(text, i, text.len())
+        if c >= 32 && (wide || c > 126) && !is_square(c) && !f.faces[first].more.contains(c) && !fresh.contains(c) { fresh.push(c) }
+        i += n
+    }
+    if fresh.is_empty() { return started }
+    for k in first..(if wide { f.faces.len() } else { f.wide ?? f.faces.len() }) {
+        f.select(ctx, k)
+        for c in fresh { f.faces[k].more.insert(c, drawn_width(ctx, std.text.from_scalar(c))) }
+    }
+    true
+}
+
+/// The loaded face for `font`, or the nearest size.
+fn Fonts.index(f: Fonts, font: ui.Font, wide: bool) -> u64 {
+    let (size, bold) = (font.effective_pt(), is_bold(font))
+    let best: u64 = 0
+    let miss: f32 = 10000.0
+    for i in 0..f.faces.len() {
+        if f.faces[i].wide != (wide && f.wide.is_some()) { continue }
+        let d = std.f32.abs(f.faces[i].size - size) + (if f.faces[i].bold == bold { 0.0 } else { 0.4 })
+        if d < miss { best = i; miss = d }
+    }
+    best
+}
+
+fn Fonts.advance(f: Fonts, face: u64, c: u32) -> f32 {
+    if c < 32 { return 0.0 }
+    if is_square(c) { return f.faces[face].size }
+    if c < 127 && !f.faces[face].wide { return f.faces[face].ascii[(c - 32).to_u64()] }
+    f.faces[face].more.lookup(c) ?? f.faces[face].size
+}
+
+pub fn Fonts.width(f: Fonts, text: [u8], font: ui.Font) -> f32 {
+    let face = f.index(font, is_wide(text))
+    let w: f32 = 0.0
+    let i: u64 = 0
+    while i < text.len() {
+        let (c, n) = ui.utf8_scalar(text, i, text.len())
+        w += f.advance(face, c)
+        i += n
+    }
+    w
+}
+
+/// The line starting at `from`: as many whole words as fit, or part of one that is wider than
+/// half the line.
+fn Fonts.line_at(f: Fonts, text: [u8], from: u64, width: f32, font: ui.Font) -> Line {
+    let face = f.index(font, is_wide(text))
+    let w: f32 = 0.0
+    // The last space and the last place a line of Chinese may break, with the letters before each.
+    let word: Option<(Line, u64)> = .None
+    let cut = Line { end: from, next: from, w: 0.0 }
+    let letters: u64 = 0
+    let i = from
+    while i < text.len() {
+        let (c, n) = ui.utf8_scalar(text, i, text.len())
+        if c == '\n' { return Line { end: i, next: i + 1, w } }
+        if c == ' ' { word = .Some((Line { end: i, next: i + 1, w }, letters)) }
+        else if !hangs(c) || i == from { cut = Line { end: i, next: i, w } }
+        let a = f.advance(face, c)
+        if w + a > width && i > from {
+            if word is .Some(l) && l.1 > letters / 2 { return l.0 }
+            return if cut.end > from { cut } else { Line { end: i, next: i, w } }
+        }
+        w += a
+        i += n
+        letters += 1
+    }
+    Line { end: i, next: i, w }
+}
+
+/// The first line of `text` in `width`, and where the rest starts.
+pub fn Fonts.first(f: Fonts, text: str, width: f32, font: ui.Font) -> (str, u64) {
+    let l = f.line_at(text, 0, width, font)
+    (text[0..l.end].clone(), l.next)
+}
+
+pub fn Fonts.wrap(f: Fonts, text: str, width: f32, font: ui.Font) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let l = f.line_at(text, at, width, font)
+        out.push(text[at..l.end].clone())
+        at = l.next
+    }
+    out
+}
+
+/// `text` on one line, cut with "..." when it does not fit. Never less than its first letter.
+pub fn Fonts.fit(f: Fonts, text: str, width: f32, font: ui.Font) -> str {
+    if f.width(text, font) <= width { return text.clone() }
+    let room = width - f.width("...", font)
+    let face = f.index(font, is_wide(text))
+    let w: f32 = 0.0
+    let i: u64 = 0
+    while i < text.len() {
+        let (c, n) = ui.utf8_scalar(text, i, text.len())
+        w += f.advance(face, c)
+        if w > room && i > 0 { break }
+        i += n
+    }
+    "${text[0..i].trim()}..."
+}
+
+fn Fonts.metrics(f: Fonts, font: ui.Font, wide: bool, w: f32, lines: u64) -> ui.engine.GlyphMetrics {
+    let k = f.index(font, wide)
+    let (up, down) = (f.faces[k].ascent, f.faces[k].descent)
+    font.set_lines(ui.engine.GlyphMetrics { w, h: (up + down) * lines.to_f32(), base: up, cap: up * 0.75 }, lines)
+}
+
+impl ui.engine.TextSystem for Fonts {
+    fn line(t: Fonts, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics {
+        let text = bytes.view_of()[at.to_u64()..at.to_u64() + len.to_u64()]
+        t.metrics(font, is_wide(text), t.width(text, font), 1)
+    }
+    fn wrap(t: Fonts, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics {
+        let text = bytes.view_of()[at.to_u64()..at.to_u64() + len.to_u64()]
+        let (from, lines, widest) = (0u64, 0u64, 0.0f32)
+        while from < text.len() {
+            let l = t.line_at(text, from, width, font)
+            lines += 1
+            widest = std.num.max<f32>(widest, l.w)
+            from = l.next
+        }
+        t.metrics(font, is_wide(text), widest, std.num.max<u64>(lines, 1))
+    }
+    fn empty(t: Fonts, font: ui.Font) -> ui.engine.GlyphMetrics { t.metrics(font, false, 0.0, 1) }
+}
+
+/// Answers `v.measure_text` from the same widths. `face` packs the font slot in its low byte.
+layer Measured(fonts: view Fonts): ui.engine.MeasureTextHost {
+    fn measure(handle: u64, text: [u8], size_pt: f32, face: u32) -> f32 {
+        fonts.width(text, ui.Font.sized(size_pt, (face & 0xFF).to_u8()))
+    }
+}
