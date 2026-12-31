@@ -234,9 +234,16 @@ pub fn Window.submit(mut w: Window, frame: [u8], take_back: bool) -> bool needs 
 
 pub fn Window.submit_with(mut w: Window, frame: [u8], options: FrameOptions) -> bool needs { Device } fails { Problem } {
     let msg = w.packet_with(frame,options)?
+    let result = try Device.send(w.fd,msg,msg.len(),0x4040)
+    complete_submission(mut w,options.takes_input,result)?
+}
+
+// Pure transition after packet validation and one attempted socket write.
+priv fn complete_submission(mut w: Window, takes_input: bool, result: Result<i64,std.os.Errno>) -> bool fails { Problem } {
     errdefer w.finish()
-    let n = Device.send(w.fd,msg,msg.len(),0x4040) catch {
-        std.os.Errno { code } => {
+    let n = match result {
+        .Ok(count) => count,
+        .Err(std.os.Errno { code }) => {
             if code == std.os.EAGAIN || code == std.os.EINTR { return false }
             fail Problem {}
         }
@@ -244,7 +251,7 @@ pub fn Window.submit_with(mut w: Window, frame: [u8], options: FrameOptions) -> 
     if n != 12056 { fail Problem {} }
     w.requested = false
     w.in_flight = true
-    w.sent_input = options.takes_input
+    w.sent_input = takes_input
     w.sequence += 1
     true
 }

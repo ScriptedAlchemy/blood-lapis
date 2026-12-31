@@ -113,6 +113,12 @@ sh tools/check-examples.sh
 
 The tests use local fixtures, including a shell process on private pipes for GPIO. The script builds each program above as a separate consumer and emits ARM64 Linux LLVM IR. It needs no device.
 
+### Check the Window protocol model
+
+Run `blood test --engine native -k "window grant model"` for just the offline
+[grant lifecycle checks](docs/window-verification.md). They use the test-only
+Blood `verify` package and do not open a socket or call a device service.
+
 ### Run the Linux integration test
 
 On a Linux builder with the native libraries, install `dbus-daemon` and the Python bindings for GIO. Debian packages them as `dbus-daemon` and `python3-gi`. Run the following commands from the checkout.

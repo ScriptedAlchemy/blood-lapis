@@ -1,0 +1,276 @@
+namespace lapis
+
+// Finite protocol, independent of Window and the wire encoder. Epochs 1 and 3
+// are grants, 2 and 4 are hidden. Frame numbers span grants; serials do not.
+@derive(Copy, Eq, Hash)
+priv enum Phase { Idle, Credit, Awaiting, Ended, Invalid }
+
+@derive(Copy, Eq, Hash)
+priv struct GrantState {
+    epoch: u32 = 0,
+    phase: Phase = .Idle,
+    request: u64 = 0,
+    input: u64 = 0,
+    frame: u64 = 0,
+    shown: u64 = 0,
+    sent_input: bool = false,
+    shown_input: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum GrantAction {
+    Show, Hide, ReplayVisibility, Request(u64), Submit(bool), Blocked, Interrupted, ShortWrite, SendError,
+    Present(u64), Drop(u64), Input(u64), StaleRequest, StaleInput, LatePresent,
+    LateDrop, WrongToken, WrongEpoch, ForeignWindow, ForeignGeneration, Malformed, Close
+}
+
+@derive(Copy)
+priv struct GrantModel {}
+
+impl verify.Named<GrantAction> for GrantModel {
+    fn action_name(_m: Self, a: GrantAction) -> str { "$a" }
+}
+
+priv fn visible_epoch(epoch: u32) -> bool { epoch == 1 || epoch == 3 }
+
+impl verify.Model<GrantState, GrantAction> for GrantModel {
+    fn init(_m: Self, mut out: Vec<GrantState>) { out.push(GrantState {}) }
+
+    fn actions(_m: Self, s: GrantState, mut out: Vec<GrantAction>) {
+        if s.epoch == 0 || s.epoch == 2 { out.push(.Show) }
+        if visible_epoch(s.epoch) { out.push(.Hide) }
+        if s.epoch != 0 {
+            out.push(.ReplayVisibility)
+            out.push(.ForeignWindow)
+            out.push(.ForeignGeneration)
+        }
+        if s.epoch >= 2 {
+            out.push(.StaleRequest)
+            out.push(.StaleInput)
+            out.push(.LatePresent)
+            out.push(.LateDrop)
+        }
+        out.push(.WrongToken)
+        out.push(.WrongEpoch)
+        out.push(.Malformed)
+        out.push(.Close)
+        out.push(.Request(1))
+        out.push(.Request(2))
+        out.push(.Input(1))
+        out.push(.Input(3))
+        for n: u64 in 1..=2 {
+            out.push(.Present(n))
+            out.push(.Drop(n))
+        }
+        // Bound successful writes, not attempts without credit.
+        if s.frame < 2 || s.phase != .Credit {
+            out.push(.Submit(false))
+            out.push(.Submit(true))
+        }
+        if s.phase == .Credit {
+            out.push(.Blocked)
+            out.push(.Interrupted)
+            out.push(.ShortWrite)
+            out.push(.SendError)
+        }
+    }
+
+    fn step(_m: Self, s: GrantState, a: GrantAction) -> Option<GrantState> {
+        let end = GrantState { phase: .Ended, frame: s.frame }
+        if s.phase == .Ended { return .Some(end) }
+        let active = visible_epoch(s.epoch)
+        let next = match a {
+            .Show | .Hide => GrantState { epoch: s.epoch + 1, frame: s.frame },
+            .ReplayVisibility | .ForeignWindow | .ForeignGeneration | .Malformed | .Close | .ShortWrite | .SendError => end,
+            .StaleRequest | .StaleInput | .LatePresent | .LateDrop | .WrongToken | .WrongEpoch | .Blocked | .Interrupted => s,
+            .Submit(takes) => if s.phase == .Credit {
+                GrantState { phase: .Awaiting, frame: s.frame + 1, sent_input: takes, ..s }
+            } else { s },
+            .Request(n) => if !active { s } else if s.phase == .Idle && n > s.request {
+                GrantState { phase: .Credit, request: n, ..s }
+            } else { end },
+            .Input(n) => if !active { s } else if n > s.input {
+                GrantState { input: n, ..s }
+            } else { end },
+            .Present(n) => if !active { s } else if s.phase == .Awaiting && n == s.frame {
+                GrantState { phase: .Idle, shown: n, shown_input: s.sent_input, ..s }
+            } else { end },
+            .Drop(n) => if !active { s } else if s.phase == .Awaiting && n == s.frame {
+                GrantState { phase: .Idle, ..s }
+            } else { end }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: GrantState, mut broken: Vec<verify.FailureId>) {
+        let revoked = GrantState { epoch: s.epoch, frame: s.frame }
+        let terminal = GrantState { phase: .Ended, frame: s.frame }
+        if (!visible_epoch(s.epoch) || s.phase == .Ended) && s != revoked && s != terminal {
+            broken.push(verify.FailureId.invariant("revocation", .Custom("retained authority")))
+        }
+        if s.phase == .Invalid || (s.phase != .Idle && s.phase != .Ended && s.request == 0) ||
+            (s.phase == .Awaiting && s.frame <= s.shown) || s.shown > s.frame ||
+            (s.shown_input && s.shown == 0) || (s.sent_input && s.frame == 0) {
+            broken.push(verify.FailureId.invariant("frame", .Custom("unearned frame or input")))
+        }
+    }
+}
+
+priv struct WindowDriver {
+    w: Window = Window { fd: -1, path: "" },
+    pixels: Vec<u8> = Vec.filled<u8>(12000,165),
+    retain_credit_mutant: bool = false
+}
+
+priv fn wire_token(epoch: u32) -> u64 { if epoch == 3 { 0x100000025 } else { 19 } }
+
+// Construct a peer stimulus. Before visibility and while hidden, use a
+// well-formed but unauthorized grant, not a malformed zero-token request.
+priv fn stimulus(a: GrantAction, epoch: u32) -> Vec<u8> {
+    let active: u32 = if epoch == 0 { 1 } else { epoch }
+    let token = wire_token(active)
+    match a {
+        .Show => control(2,0x101,epoch+1,0,wire_token(epoch+1)),
+        .Hide => control(2,0x200,epoch+1,0,0),
+        .ReplayVisibility => control(2,0x101,epoch,0,token),
+        .Request(n) => control(3,0,active,n,token),
+        .Present(n) => control(4,0,active,n,token),
+        .Drop(n) => control(5,1,active,n,token),
+        .Input(n) => control(8,1,active,n,token),
+        .StaleRequest => control(3,0,1,1,19),
+        .StaleInput => control(8,1,1,1,19),
+        .LatePresent => control(4,0,1,1,19),
+        .LateDrop => control(5,3,1,1,19),
+        .WrongToken => control(3,0,active,1,99),
+        .WrongEpoch => control(3,0,active+1,1,token),
+        .ForeignWindow | .ForeignGeneration => {
+            let bad = control(3,0,active,1,token)
+            if a == .ForeignWindow { bad[12] = 3 } else { bad[16] = 3 }
+            bad
+        },
+        .Malformed => control(3,0,active,0,token),
+        .Close => control(6,6,0,0,0),
+        .Submit(_) | .Blocked | .Interrupted | .ShortWrite | .SendError => []
+    }
+}
+
+priv fn drive_write(mut w: Window, pixels: [u8], a: GrantAction) -> bool {
+    let takes = a == .Submit(true)
+    let packet = w.packet_with(pixels,FrameOptions { takes_input: takes }) ?? return !w.requested
+    if !w.requested || packet.len() != 12056 || std.bytes.load_u16_le(packet,10) != (if takes { 9 } else { 1 }) ||
+        std.bytes.load_u32_le(packet,12) != 1 || std.bytes.load_u32_le(packet,16) != 2 ||
+        std.bytes.load_u32_le(packet,20) != w.grant.visibility || std.bytes.load_u64_le(packet,24) != w.sequence + 1 ||
+        std.bytes.load_u64_le(packet,32) != w.grant.token || std.bytes.load_u32_le(packet,48) != 12000 { return false }
+    let written: Result<i64,std.os.Errno> = match a {
+        .Blocked => .Err(std.os.Errno { code: std.os.EAGAIN }),
+        .Interrupted => .Err(std.os.Errno { code: std.os.EINTR }),
+        .SendError => .Err(std.os.Errno { code: std.os.EIO }),
+        .ShortWrite => .Ok(1),
+        _ => .Ok(12056)
+    }
+    let fatal = a is .ShortWrite | .SendError
+    let ok = complete_submission(mut w,takes,written) ?? return fatal
+    !fatal && ok == (a is .Submit(_))
+}
+
+impl verify.Sut<GrantState, GrantAction> for WindowDriver {
+    fn reset(mut sut: Self) { sut.w = Window { fd: -1, path: "" } }
+
+    fn apply(mut sut: Self, a: GrantAction) fails { verify.Refused } {
+        if a is .Submit(_) | .Blocked | .Interrupted | .ShortWrite | .SendError {
+            if !drive_write(mut sut.w,sut.pixels,a) { fail verify.Refused {} }
+            return
+        }
+        let epoch = sut.w.grant.visibility
+        let closed = sut.w.closed
+        let pending = sut.w.requested
+        let serial = sut.w.input_serial
+        let bytes = stimulus(a,epoch)
+        let e = sut.w.decode(bytes) catch {
+            Problem {} => {
+                if !sut.w.closed || (!closed && a == .Close) { fail verify.Refused {} }
+                return
+            }
+        }
+        if sut.retain_credit_mutant && pending && a == .Hide { sut.w.requested = true }
+        if closed || (sut.w.closed && a != .Close) { fail verify.Refused {} }
+        let ignored = (a is .WrongToken | .WrongEpoch | .StaleRequest | .StaleInput | .LatePresent | .LateDrop) ||
+            (!visible_epoch(epoch) && (a is .Request(_) | .Input(_) | .Present(_) | .Drop(_)))
+        let kind: u16 = if ignored { 0 } else { std.bytes.load_u16_le(bytes,6) }
+        if e.kind != kind || e.flags != (if ignored { 0 } else { std.bytes.load_u16_le(bytes,10) }) ||
+            e.sequence != (if ignored { 0 } else { std.bytes.load_u64_le(bytes,24) }) ||
+            e.gap != (kind == INPUT && e.sequence != serial + 1) { fail verify.Refused {} }
+    }
+
+    fn observe(sut: Self) -> GrantState {
+        let epoch = sut.w.grant.visibility
+        let identity = if epoch == 0 { Grant {} } else {
+            Grant { window: 1, generation: 2, visibility: epoch, token: if visible_epoch(epoch) { wire_token(epoch) } else { 0 } }
+        }
+        let phase: Phase = if sut.w.grant != identity || (sut.w.requested && sut.w.in_flight) ||
+            (sut.w.closed && (sut.w.requested || sut.w.in_flight)) { .Invalid }
+            else if sut.w.closed { .Ended } else if sut.w.in_flight { .Awaiting }
+            else if sut.w.requested { .Credit } else { .Idle }
+        GrantState { epoch, phase, request: sut.w.request_serial, input: sut.w.input_serial,
+            frame: sut.w.sequence, shown: sut.w.presented, sent_input: sut.w.sent_input, shown_input: sut.w.displayed_input }
+    }
+}
+
+test "window grant model: exhaustive safety and Window conformance" {
+    let spec = verify.spec<GrantModel, GrantState, GrantAction>(GrantModel {})
+    let graph = spec.explore(.{ name: "window grants", deadlock: true })
+    let driver = WindowDriver {}
+    let proof = spec.try_conform(graph,mut driver,.{ name: "Window" })
+    proof.assert_proved()
+    let assert .Proved { stats: .Graph { states, edges, depth, .. } } = proof
+    assert states == graph.states_len() && edges == graph.generated_edges()
+    assert states == 250 && edges == 5259 && depth == 10
+
+    // Audit transitions as well as states. Require actual reachable edges,
+    // not just a nonempty alphabet.
+    let reach = verify.ReachTracker.new()
+    for site in ["retry", "present input", "drop keeps display", "hide pending", "hide in flight",
+        "hide displayed", "late receipt", "serial restart", "second grant frame", "terminal"] {
+        reach.expect(.Reachable, site)
+    }
+    let actions: Vec<GrantAction> = []
+    for i in 0..states {
+        let assert .Some(s) = graph.get_cloned(i)
+        actions.clear()
+        verify.Model.actions(GrantModel {},s,mut actions)
+        for a in actions {
+            let assert .Some(t) = verify.Model.step(GrantModel {},s,a)
+            if s.frame != t.frame {
+                assert (a is .Submit(_)) && s.phase == .Credit && t.phase == .Awaiting && t.frame == s.frame + 1
+            }
+            if t.shown > s.shown {
+                assert a == .Present(s.frame) && s.phase == .Awaiting && t.shown == s.frame
+            }
+            if t.shown_input && !s.shown_input { assert a == .Present(s.frame) && s.sent_input }
+            if s.phase == .Ended { assert t == s }
+            if a == .Blocked && t.phase == .Credit { reach.reachable("retry") }
+            if !s.shown_input && t.shown_input { reach.reachable("present input") }
+            if a == .Drop(2) && s.phase == .Awaiting && s.frame == 2 && !s.sent_input && t.shown_input {
+                reach.reachable("drop keeps display")
+            }
+            if a == .Hide && s.phase == .Credit { reach.reachable("hide pending") }
+            if a == .Hide && s.phase == .Awaiting { reach.reachable("hide in flight") }
+            if a == .Hide && s.shown_input { reach.reachable("hide displayed") }
+            if a == .LatePresent && s.epoch == 3 && s.phase == .Awaiting && t == s { reach.reachable("late receipt") }
+            if t.epoch == 3 && t.request == 1 && t.input == 1 { reach.reachable("serial restart") }
+            if s.epoch == 3 && s.frame == 1 && s.request == 1 && t.frame == 2 { reach.reachable("second grant frame") }
+            if s.phase == .Ended && a == .Show && t == s { reach.reachable("terminal") }
+        }
+    }
+    reach.assert_all()
+}
+
+test "window grant model: retaining credit on hide must yield a counterexample" {
+    let spec = verify.spec<GrantModel, GrantState, GrantAction>(GrantModel {})
+    let graph = spec.explore(.{ name: "window grants" })
+    let mutant = WindowDriver { retain_credit_mutant: true }
+    let proof = spec.try_conform(graph,mut mutant,.{ name: "retained credit" })
+    let assert .Violated { id, witness: .Edge { steps, .. }, .. } = proof
+    assert id.kind == .ConformDrift
+    assert steps.len() == 3 && steps[0] == .Show && (steps[1] is .Request(_)) && steps[2] == .Hide
+}
