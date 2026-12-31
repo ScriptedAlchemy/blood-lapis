@@ -1,0 +1,147 @@
+namespace lapis
+
+@derive(std.Json)
+pub struct Connector { state: str }
+@derive(std.Json)
+pub struct PinAccess { access: str, pins: Vec<str>, accessible: bool, profile: str, process_api_version: u32 }
+@derive(std.Json)
+pub struct Endpoint { accessible: bool, path: str, bus: Option<u32> = .None }
+@derive(std.Json)
+pub struct Mode { active: str, pending: Option<str>, status: str }
+@derive(std.Json)
+pub struct Pin { gpio: bool, group: str, owner: str, stock: str }
+@derive(std.Json)
+pub struct Discovery {
+    version: u32, connector: Connector, gpio: PinAccess,
+    mode_change_supported: bool, modes: Map<str,Mode>,
+    buses: Map<str,Option<Endpoint>>, pins: Map<str,Pin>
+}
+
+fn pin_name(pin: str) -> bool {
+    pin.len() == 2 && pin.byte(0) == 68 && pin.byte(1) >= 49 && pin.byte(1) <= 56
+}
+
+fn group_name(group: str) -> bool { group == "uart" || group == "i2c" || group == "spi" }
+
+pub fn Discovery.endpoint(d: Discovery, group: str) -> Endpoint fails { Error } {
+    if !group_name(group) { fail invalid("bus group") }
+    if d.connector.state != "on" { fail Error { name: "PowerUnavailable" } }
+    let .Some(.Some(endpoint)) = d.buses.lookup(group) else { fail Error { name: "NoEndpoint" } }
+    if !endpoint.accessible || endpoint.path.is_empty() { fail Error { name: "InaccessibleEndpoint" } }
+    endpoint
+}
+
+pub fn Discovery.available(d: Discovery, pin: str) -> bool {
+    pin_name(pin) && d.connector.state == "on" && d.gpio.process_api_version == 1 &&
+        (d.gpio.access == "direct" || d.gpio.access == "workbench") && d.gpio.pins.contains(pin)
+}
+
+fn gpio_error(json: str) -> Error {
+    let c = std.json.Cursor.new(json)
+    let error = c.field("error") ?? return Error { name: "OutcomeUnknown" }
+    Error { name: error.str_or("code","OutcomeUnknown") ?? "OutcomeUnknown",
+        message: error.str_or("message","") ?? "" }
+}
+
+fn gpio_run(args: Vec<str>) -> str needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("/usr/bin/lapis-gpio")
+    cmd.args = args.clone()
+    cmd.timeout_ns = 10000000000
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => fail gpio_error(output.stdout)
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { fail Error { name: "GpioUnavailable" } }
+            fail Error { name: "OutcomeUnknown" }
+        }
+    }
+    output.stdout.trim()
+}
+
+fn parse_discovery(json: str) -> Discovery fails { Error } {
+    let d = std.json.decode<Discovery>(json) catch { std.json.Bad { .. } => fail malformed() }
+    if d.version != 1 { fail Error { name: "UnsupportedGpioVersion" } }
+    d
+}
+
+pub fn discover() -> Discovery needs { std.sys.Process } fails { Error } {
+    parse_discovery(gpio_run(["list"])?)?
+}
+
+fn gpio_reply(json: str, pin: str) fails { Error } {
+    let c = std.json.Cursor.new(json)
+    if (c.u64_or("version",0) ?? 0) != 1 || !(c.bool_or("ok",false) ?? false) ||
+        (!pin.is_empty() && (c.str_or("pin","") ?? "") != pin) { fail gpio_error(json) }
+}
+
+pub fn describe_pin(pin: str) -> Pin needs { std.sys.Process } fails { Error } {
+    if !pin_name(pin) { fail invalid("pin") }
+    let json = gpio_run(["describe",pin.clone(),"--json"])?
+    gpio_reply(json,pin)?
+    std.json.decode<Pin>(json) catch { std.json.Bad { .. } => fail malformed() }
+}
+
+/// Administrator operation. Only stages a profile for the next boot.
+pub fn stage_mode(group: str, mode: str) needs { std.sys.Process } fails { Error } {
+    if !group_name(group) || (mode != "native" && mode != "gpio") { fail invalid("pin mode") }
+    if !discover()?.mode_change_supported { fail Error { name: "ModeUnsupported" } }
+    gpio_reply(gpio_run(["mode",group.clone(),mode.clone(),"--next-boot","--json"])?,"")?
+}
+
+fn valid_bias(bias: str) -> bool {
+    bias == "as-is" || bias == "pull-up" || bias == "pull-down" || bias == "disabled"
+}
+
+fn require_pin(pin: str) needs { std.sys.Process } fails { Error } {
+    if !pin_name(pin) { fail invalid("pin") }
+    if !discover()?.available(pin) { fail Error { name: "PinUnavailable", message: pin.clone() } }
+}
+
+pub fn read_pin(pin: str, bias: str = "as-is", settle_ms: u32 = 0) -> bool needs { std.sys.Process } fails { Error } {
+    if settle_ms > 100 || !valid_bias(bias) { fail invalid("input options") }
+    require_pin(pin)?
+    let json = gpio_run(["read",pin.clone(),"--bias",bias.clone(),"--settle-ms","$settle_ms","--json"])?
+    gpio_reply(json,pin)?
+    let value = std.json.Cursor.new(json).u64_or("value",2) ?? 2
+    if value > 1 { fail malformed() }
+    value == 1
+}
+
+pub struct Output { high: bool, drive: str = "push-pull", bias: str = "as-is" }
+
+fn output_args(pin: str, output: Output) -> Vec<str> fails { Error } {
+    if !pin_name(pin) || !valid_bias(output.bias) || (output.drive != "push-pull" && output.drive != "open-drain") {
+        fail invalid("output options")
+    }
+    [pin.clone(),if output.high { "high" } else { "low" },"--drive",output.drive.clone(),"--bias",output.bias.clone()]
+}
+
+pub fn pulse(pin: str, output: Output, ms: u32 = 100) needs { std.sys.Process } fails { Error } {
+    if ms < 10 || ms > 5000 { fail invalid("pulse duration") }
+    let args = output_args(pin,output)?
+    require_pin(pin)?
+    args.push("--hold-ms")
+    args.push("$ms")
+    args.push("--json")
+    gpio_reply(gpio_run(args)?,pin)?
+}
+
+test "GPIO discovery respects power, native ownership and relay access" {
+    let json = """
+    {
+        "version": 1,
+        "connector": {"state": "power_off"},
+        "gpio": {"access": "workbench", "process_api_version": 1, "pins": ["D5"], "accessible": false, "profile": "custom"},
+        "mode_change_supported": true,
+        "modes": {"spi": {"active": "gpio", "pending": null, "status": "gpio"}},
+        "buses": {"uart": {"path": "/dev/ttyS8", "accessible": true}, "spi": null},
+        "pins": {},
+        "extra": true
+    }
+    """
+    let d = parse_discovery(json)?
+    assert !d.available("D5") && (try d.endpoint("uart")).is_err()
+    d.connector.state = "on"
+    assert d.available("D5") && !d.available("D1")
+    assert d.endpoint("uart")?.path == "/dev/ttyS8" && (try d.endpoint("spi")).is_err()
+    assert !pin_name("D9") && !pin_name("--help")
+}

@@ -1,0 +1,243 @@
+namespace lapis
+
+/// A claim can mix inputs and outputs. Only output pins accept set requests.
+pub struct Line {
+    pin: str, output: Option<bool> = .None, bias: str = "as-is", drive: str = "push-pull",
+    edge: str = "none", debounce_us: u32 = 0
+}
+
+@derive(std.Json)
+struct PinConfig {
+    direction: str, bias: str,
+    @std.Json(omit_empty) level: Option<u8> = .None,
+    @std.Json(omit_empty) drive: Option<str> = .None,
+    @std.Json(omit_empty) edge: Option<str> = .None,
+    @std.Json(omit_empty) debounce_us: Option<u32> = .None
+}
+
+fn pin_configs(lines: Vec<Line>) -> str fails { Error } {
+    if lines.is_empty() || lines.len() > 8 { fail invalid("claim size") }
+    let pins: Map<str,PinConfig> = Map.new()
+    for line in lines {
+        if !pin_name(line.pin) || pins.contains(line.pin) || !valid_bias(line.bias) { fail invalid("claim pin or bias") }
+        let config = PinConfig { direction:"input", bias:line.bias.clone() }
+        if line.output is .Some(high) {
+            if line.edge != "none" || line.debounce_us != 0 || (line.drive != "push-pull" && line.drive != "open-drain") {
+                fail invalid("output configuration")
+            }
+            config.direction = "output"
+            config.level = .Some(if high { 1 } else { 0 })
+            config.drive = .Some(line.drive.clone())
+        } else if line.edge != "none" {
+            if !valid_edge(line.edge) || line.debounce_us > 1000000 { fail invalid("edge configuration") }
+            config.edge = .Some(line.edge.clone())
+            config.debounce_us = .Some(line.debounce_us)
+        } else if line.debounce_us != 0 {
+            fail invalid("debounce requires edge detection")
+        }
+        pins.insert(line.pin.clone(),move config)
+    }
+    std.json.encode(pins)
+}
+
+fn valid_edge(edge: str) -> bool { edge == "rising" || edge == "falling" || edge == "both" }
+
+@derive(std.Json)
+pub struct GpioEvent {
+    version: u32, event: str, values: Map<str,u8> = Map.new(),
+    id: str = "", ok: bool = false, reason: str = "", pin: str = "", edge: str = "",
+    timestamp_ns: u64 = 0, sequence: u64 = 0, line_sequence: u64 = 0
+}
+
+struct SessionState {
+    pending: str = "",
+    serial: u64 = 0,
+    ready: bool = false,
+    released: bool = false,
+    failed: bool = false
+}
+
+pub struct GpioSession {
+    priv child: std.sys.IoChild,
+    priv buffer: std.bytes.Bytes,
+    priv state: SessionState,
+    priv outputs: Vec<str>,
+    initial: Map<str,u8>
+}
+
+fn unknown_outcome() -> Error { Error { name: "OutcomeUnknown" } }
+
+fn SessionState.accept(mut s: SessionState, line: str) -> GpioEvent fails { Error } {
+    errdefer { s.failed = true }
+    let event = std.json.decode<GpioEvent>(line) catch { std.json.Bad { .. } => fail unknown_outcome() }
+    if event.version != 1 || s.released || s.failed { fail unknown_outcome() }
+    if event.event == "error" { fail gpio_error(line) }
+    if !s.ready {
+        if event.event != "ready" { fail unknown_outcome() }
+        s.ready = true
+    } else if event.event == "result" {
+        if s.pending.is_empty() || event.id != s.pending || !event.ok { fail unknown_outcome() }
+        s.pending = ""
+    } else if event.event == "released" {
+        if !s.pending.is_empty() { fail unknown_outcome() }
+        s.released = true
+    } else if event.event != "edge" && event.event != "event_loss" {
+        fail unknown_outcome()
+    }
+    event
+}
+
+fn next_line(mut buffer: std.bytes.Bytes) -> Option<str> fails { Error } {
+    for i in 0..buffer.len() {
+        if buffer.view_of()[i] == 10 {
+            let line = std.text.from_utf8_slice(buffer.view_range(0,i)) catch { std.Malformed { .. } => fail unknown_outcome() }
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(buffer.view_range(i+1,buffer.len()))
+            buffer = move rest
+            return .Some(line)
+        }
+    }
+    if buffer.len() > 65536 { fail unknown_outcome() }
+    .None
+}
+
+pub fn GpioSession.next(mut session: GpioSession, timeout_ms: u32 = 5000) -> GpioEvent fails { Error } {
+    if session.state.released || session.state.failed { fail unknown_outcome() }
+    errdefer { session.state.failed = true }
+    loop {
+        if next_line(mut session.buffer)? is .Some(line) { return session.state.accept(line)? }
+        let n = session.child.read_stdout_within(mut session.buffer,timeout_ms.to_u64()*1000000) catch {
+            std.sys.IoError { .. } => fail unknown_outcome()
+        }
+        if n == 0 { fail unknown_outcome() }
+    }
+}
+
+fn start_session(move args: Vec<str>, lines: Vec<Line>, ms: u32) -> GpioSession needs { std.sys.Process } fails { Error } {
+    if ms < 10 || ms > 60000 { fail invalid("session duration") }
+    let d = discover()?
+    let outputs: Vec<str> = []
+    for line in lines {
+        if !d.available(line.pin) { fail Error { name: "PinUnavailable", message: line.pin.clone() } }
+        if line.output.is_some() { outputs.push(line.pin.clone()) }
+    }
+    args.push("--max-hold-ms")
+    args.push("$ms")
+    args.push("--json")
+    let cmd = std.sys.command("/usr/bin/lapis-gpio")
+    cmd.args = move args
+    cmd.timeout_ns = (ms.to_u64()+8000)*1000000
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => fail unknown_outcome() }
+    let session = GpioSession { child:move child, buffer:std.bytes.Bytes.new(), state:SessionState {}, outputs, initial: Map.new() }
+    errdefer { let _ = try session.close() }
+    let ready = session.next()?
+    for line in lines {
+        let .Some(value) = ready.values.lookup(line.pin) else { fail unknown_outcome() }
+        if value > 1 { fail unknown_outcome() }
+        if line.output is .Some(high) {
+            if high != (value == 1) { fail unknown_outcome() }
+        }
+    }
+    session.initial = ready.values.clone()
+    move session
+}
+
+pub fn hold(pin: str, output: Output, ms: u32 = 5000) -> GpioSession needs { std.sys.Process } fails { Error } {
+    let args: Vec<str> = ["hold"]
+    for arg in output_args(pin,output)? { args.push(arg.clone()) }
+    start_session(move args,[Line { pin:pin.clone(), output:.Some(output.high) }],ms)?
+}
+
+pub fn watch(pin: str, edge: str = "both", debounce_us: u32 = 0, bias: str = "as-is", ms: u32 = 5000) -> GpioSession needs { std.sys.Process } fails { Error } {
+    if !pin_name(pin) || !valid_edge(edge) || !valid_bias(bias) || debounce_us > 1000000 { fail invalid("watch options") }
+    let args: Vec<str> = ["watch",pin.clone(),"--edge",edge.clone(),"--debounce-us","$debounce_us","--bias",bias.clone()]
+    start_session(move args,[Line { pin:pin.clone() }],ms)?
+}
+
+pub fn claim(lines: Vec<Line>, ms: u32 = 5000) -> GpioSession needs { std.sys.Process } fails { Error } {
+    let args: Vec<str> = ["claim","--pins-json",pin_configs(lines)?]
+    start_session(move args,lines,ms)?
+}
+
+@derive(std.Json)
+struct GpioRequest {
+    version: u32 = 1, id: str, op: str,
+    @std.Json(omit_empty) values: Option<Map<str,u8>> = .None
+}
+
+fn GpioSession.request(mut session: GpioSession, op: str, values: Option<Map<str,u8>>) -> str fails { Error } {
+    if !session.state.pending.is_empty() || session.state.failed || session.state.released { fail invalid("session is not ready") }
+    session.state.serial += 1
+    let id = "${session.state.serial}"
+    let request = GpioRequest { id:id.clone(), op:op.clone(), values:values.clone() }
+    session.state.pending = id.clone()
+    session.child.write_all("${std.json.encode(request)}\n") catch {
+        std.sys.IoError { .. } => {
+            session.state.failed = true
+            fail unknown_outcome()
+        }
+    }
+    id
+}
+
+/// Read next() until the matching result. Edges can arrive in between.
+pub fn GpioSession.get(mut session: GpioSession) -> str fails { Error } {
+    session.request("get",.None)?
+}
+
+pub fn GpioSession.set(mut session: GpioSession, values: Map<str,u8>) -> str fails { Error } {
+    if values.is_empty() { fail invalid("missing output values") }
+    for pin in values.keys_view() {
+        if !session.outputs.contains(pin) || (values.get(pin) ?? 2) > 1 { fail invalid("output pin or value") }
+    }
+    session.request("set",.Some(values.clone()))?
+}
+
+/// EOF requests release even on an error path. Require a receipt and clean exit.
+pub fn GpioSession.close(move session: GpioSession) needs { std.sys.Process } fails { Error } {
+    session.child.close_stdin()
+    while !session.state.released && !session.state.failed {
+        let _ = session.next(2000) ?? break
+    }
+    let released = session.state.released
+    let GpioSession { child, .. } = move session
+    let exit = child.close_exit() catch { std.sys.IoError { .. } => fail unknown_outcome() }
+    if !released || exit != .Code(0) { fail unknown_outcome() }
+}
+
+test "claim keeps a low output distinct from input and rejects duplicate pins" {
+    let a = Line { pin:"D5", output:.Some(false) }
+    let b = Line { pin:"D6", bias:"pull-up" }
+    let pins = pin_configs([a.clone(),b])?
+    let c = std.json.Cursor.new(pins)
+    assert c.field("D5")?.field("level")?.as_u64()? == 0
+    assert c.field("D6")?.get_field("level")?.is_none()
+    assert (try pin_configs([a.clone(),a])).is_err()
+}
+
+test "session matches results across intervening edges and rejects lost receipts" {
+    let s = SessionState {}
+    let _ = s.accept("{\"version\":1,\"event\":\"ready\",\"values\":{\"D5\":1}}")?
+    s.pending = "1"
+    let buffer = std.bytes.Bytes.new()
+    buffer.push_str("{\"version\":1,\"event\":\"edge\"")
+    assert next_line(mut buffer)?.is_none()
+    buffer.push_str("}\n{\"version\":1,\"event\":\"result\",\"id\":\"1\",\"ok\":true}\n")
+    assert s.accept(next_line(mut buffer)? ?? "")?.event == "edge" && s.pending == "1"
+    assert s.accept(next_line(mut buffer)? ?? "")?.ok && s.pending.is_empty()
+    s.pending = "2"
+    assert (try s.accept("{\"version\":1,\"event\":\"released\"}")).is_err() && s.failed
+}
+
+test "GPIO sessions reject mismatched results and preserve daemon refusals" {
+    let s = SessionState { ready:true, pending:"7" }
+    assert (try s.accept("{\"version\":1,\"event\":\"result\",\"id\":\"6\",\"ok\":true}")).is_err()
+    assert s.failed
+    let busy = SessionState {}
+    let failure = try busy.accept("{\"version\":1,\"event\":\"error\",\"error\":{\"code\":\"busy\"}}")
+    let .Err(error) = failure else { assert false; return }
+    assert error.name == "busy" && busy.failed
+    let released = SessionState { ready:true }
+    let _ = released.accept("{\"version\":1,\"event\":\"released\",\"reason\":\"stdin_closed\"}")?
+    assert released.released && !released.failed
+}
