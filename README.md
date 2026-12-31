@@ -85,10 +85,11 @@ The app submits a frame only when the window manager requests one. It leaves foc
 
 ## Check an external monitor
 
-The display helpers need filesystem access to read the connector status. On a
-revision with `.Fs` in the library manifest, set `caps: [.Process, .Fs]` on
-the application's `lapis` dependency and run `blood pkg lock`. The older Hello
-pin above predates this support. This query does not open a window.
+The display helpers need filesystem access to read the connector status.
+Use a revision supporting [consumer-selected grants](docs/api.md#external-monitor),
+set `caps: [.Process, .Fs]` on the application's `lapis` dependency and run
+`blood pkg lock`. The older Hello pin above predates this support. This query
+does not open a window.
 
 ```blood
 namespace example
