@@ -5,6 +5,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/lapis-linux.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 cp "$root"/*.blood "$work/"
+cp "$root/package.lock" "$work/"
 cp "$root/tools/linux/client.blood.in" "$work/client.blood"
 (
     cd "$work"
