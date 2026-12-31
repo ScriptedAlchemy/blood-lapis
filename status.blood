@@ -1,0 +1,214 @@
+namespace lapis
+
+/// Gauge values can be cached. A missing thermistor reading differs from 0 °C.
+pub struct Battery {
+    state: str, percentage: u8, voltage_uv: i32, current_ua: i32,
+    temperature_deci_c: Option<i32>, board_deci_c: i32,
+    empty_seconds: u32, full_seconds: u32, cycles: u32,
+    charging_enabled: bool, input_limit_ua: i32
+}
+
+pub fn Bus.battery(b: Bus) -> Battery needs { Device } fails { Error } {
+    let m = b.properties("Battery")?
+    defer m.close()
+    let cell: Option<i32> = if m.find("Temperature")? { .Some(m.signed()?) } else { .None }
+    Battery {
+        state: m.field("State")?.text()?,
+        percentage: m.field("Percentage")?.byte()?,
+        voltage_uv: m.field("Voltage")?.signed()?,
+        current_ua: m.field("Current")?.signed()?,
+        temperature_deci_c: cell,
+        board_deci_c: m.field("BoardTemperature")?.signed()?,
+        empty_seconds: m.field("TimeToEmpty")?.uint()?,
+        full_seconds: m.field("TimeToFull")?.uint()?,
+        cycles: m.field("ChargeCycles")?.uint()?,
+        charging_enabled: m.field("ChargingEnabled")?.boolean()?,
+        input_limit_ua: m.field("InputCurrentLimit")?.signed()?
+    }
+}
+
+/// Read directly when the caller needs the original sensor error.
+pub fn Bus.cell_temperature(b: Bus) -> i32 needs { Device } fails { Error } {
+    let m = b.property("Battery","Temperature")?
+    defer m.close()
+    m.signed()?
+}
+
+pub struct Volume {
+    id: str, display_name: str, kind: str, state: str,
+    used_bytes: u64, total_bytes: u64, reserved_bytes: u64, available_bytes: u64
+}
+
+pub struct Storage { revision: u64, state: str, volumes: Vec<Volume> }
+
+pub fn Bus.storage(b: Bus) -> Storage needs { Device } fails { Error } {
+    let m = b.call("Storage","GetSnapshot",[],"tsa(sssstttt)")?
+    defer m.close()
+    let revision = m.long()?
+    let state = m.text()?
+    let volumes: Vec<Volume> = []
+    m.enter(97)?
+    while m.more()? {
+        m.enter(114)?
+        volumes.push(Volume {
+            id: m.text()?, display_name: m.text()?, kind: m.text()?, state: m.text()?,
+            used_bytes: m.long()?, total_bytes: m.long()?, reserved_bytes: m.long()?, available_bytes: m.long()?
+        })
+        m.leave()?
+    }
+    Storage { revision, state, volumes }
+}
+
+pub struct WakeSource { name: str, count: u64 }
+pub struct Power { wake_sources: Vec<WakeSource>, supported_states: Vec<str>, board_serial: str, board_hw_rev: str }
+
+pub fn Bus.power(b: Bus) -> Power needs { Device } fails { Error } {
+    let m = b.properties("Power")?
+    defer m.close()
+    let wake_sources: Vec<WakeSource> = []
+    m.field("WakeSources")?.enter(97)?
+    while m.more()? {
+        m.enter(114)?
+        wake_sources.push(WakeSource { name: m.text()?, count: m.long()? })
+        m.leave()?
+    }
+    Power {
+        wake_sources, supported_states: m.field("SupportedStates")?.strings()?,
+        board_serial: m.field("BoardSerial")?.text()?, board_hw_rev: m.field("BoardHwRev")?.text()?
+    }
+}
+
+pub struct Temperature { zone: str, milli_c: i32 }
+pub struct Trip { milli_c: i32, kind: str }
+pub struct TripPoints { zone: str, trips: Vec<Trip> }
+pub struct Thermal {
+    temperatures: Vec<Temperature>, trip_points: Vec<TripPoints>, cooling_state: i32,
+    rpm: Vec<u32>, pwm_limit: u32, auto_mode: bool, fan_fault: bool
+}
+
+pub fn Bus.thermal(b: Bus) -> Thermal needs { Device } fails { Error } {
+    let m = b.properties("Thermal")?
+    defer m.close()
+    let temperatures: Vec<Temperature> = []
+    m.field("Temperature")?.enter(97)?
+    while m.more()? {
+        m.enter(114)?
+        temperatures.push(Temperature { zone: m.text()?, milli_c: m.signed()? })
+        m.leave()?
+    }
+    let trip_points: Vec<TripPoints> = []
+    m.field("TripPoints")?.enter(97)?
+    while m.more()? {
+        m.enter(114)?
+        let zone = m.text()?
+        let trips: Vec<Trip> = []
+        m.enter(97)?
+        while m.more()? {
+            m.enter(114)?
+            trips.push(Trip { milli_c: m.signed()?, kind: m.text()? })
+            m.leave()?
+        }
+        m.leave()?
+        m.leave()?
+        trip_points.push(TripPoints { zone, trips })
+    }
+    let rpm: Vec<u32> = []
+    m.field("FanSpeeds")?.enter(97)?
+    while m.more()? { rpm.push(m.uint()?) }
+    Thermal {
+        temperatures, trip_points, cooling_state: m.field("CoolingState")?.signed()?, rpm,
+        pwm_limit: m.field("FanPwmLimit")?.uint()?, auto_mode: m.field("FanAutoMode")?.boolean()?,
+        fan_fault: m.field("FanFault")?.boolean()?
+    }
+}
+
+@derive(Copy)
+pub struct Offer { position: u32, voltage_mv: u32, max_current_ma: u32 }
+pub struct Port {
+    power_role: str, data_role: str, voltage_mv: u32, current_ma: u32,
+    altmode: str, orientation: Option<str>, offers: Vec<Offer>
+}
+pub struct UsbPd { port0: Port, port1: Port }
+
+fn Message.port(m: Message, prefix: str) -> Port needs { Device } fails { Error } {
+    let offers: Vec<Offer> = []
+    m.field("${prefix}SourceCapabilities")?.enter(97)?
+    while m.more()? {
+        m.enter(114)?
+        offers.push(Offer { position: m.uint()?, voltage_mv: m.uint()?, max_current_ma: m.uint()? })
+        m.leave()?
+    }
+    let orientation: Option<str> = if prefix == "Port0" { .Some(m.field("Port0Orientation")?.text()?) } else { .None }
+    Port {
+        power_role: m.field("${prefix}PowerRole")?.text()?, data_role: m.field("${prefix}DataRole")?.text()?,
+        voltage_mv: m.field("${prefix}Voltage")?.uint()?, current_ma: m.field("${prefix}Current")?.uint()?,
+        altmode: m.field("${prefix}Altmode")?.text()?, orientation, offers
+    }
+}
+
+pub fn Bus.usb_pd(b: Bus) -> UsbPd needs { Device } fails { Error } {
+    let m = b.properties("UsbPd")?
+    defer m.close()
+    UsbPd { port0: m.port("Port0")?, port1: m.port("Port1")? }
+}
+
+pub struct UsbShare { state: str, unlocked_until_unix: u64 }
+
+pub fn Bus.usb_share(b: Bus) -> UsbShare needs { Device } fails { Error } {
+    let m = b.properties("UsbShare")?
+    defer m.close()
+    UsbShare { state: m.field("State")?.text()?, unlocked_until_unix: m.field("UnlockedUntil")?.long()? }
+}
+
+pub struct Fingerprint {
+    variant: str, enrolled_count: Option<u32>, navigation_enabled: bool, uinput_enabled: bool
+}
+
+pub fn Bus.fingerprint(b: Bus) -> Fingerprint needs { Device } fails { Error } {
+    let m = b.properties("Fingerprint")?
+    defer m.close()
+    let count = m.field("EnrolledCount")?.uint()?
+    Fingerprint {
+        variant: m.field("Variant")?.text()?,
+        enrolled_count: if count == std.u32.MAX { .None } else { .Some(count) },
+        navigation_enabled: m.field("NavigationEnabled")?.boolean()?,
+        uinput_enabled: m.field("UinputEnabled")?.boolean()?
+    }
+}
+
+@derive(Copy)
+pub struct Expansion {
+    version: u16, revision: u64, level: u8, pending: bool, suspended: bool, monitoring_available: bool
+}
+
+fn Message.expansion(m: Message) -> Expansion needs { Device } fails { Error } {
+    Expansion {
+        version: m.word()?, revision: m.long()?, level: m.byte()?, pending: m.boolean()?,
+        suspended: m.boolean()?, monitoring_available: m.boolean()?
+    }
+}
+
+pub fn Bus.expansion(b: Bus) -> Expansion needs { Device } fails { Error } {
+    let m = b.call("GpioExpansion1","GetState",[],"qtybbb")?
+    defer m.close()
+    m.expansion()?
+}
+
+pub fn Bus.expansion_state(b: Bus) -> Expansion needs { Device } fails { Error } {
+    let m = b.property("GpioExpansion1","State")?
+    defer m.close()
+    m.enter(114)?
+    m.expansion()?
+}
+
+pub fn Bus.fault_3v3(b: Bus) -> bool needs { Device } fails { Error } {
+    let m = b.call("Expander","Expander3v3Fault",[],"b")?
+    defer m.close()
+    m.boolean()?
+}
+
+pub fn Bus.fault_5v(b: Bus) -> bool needs { Device } fails { Error } {
+    let m = b.call("Expander","Expander5vFault",[],"b")?
+    defer m.close()
+    m.boolean()?
+}

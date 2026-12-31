@@ -1,0 +1,114 @@
+namespace lapis
+
+pub enum Signal {
+    OwnerChanged { previous: str, current: str },
+    PropertiesChanged { interface: str, changed: Vec<str>, invalidated: Vec<str> },
+    ChargingStateChanged { state: str, percentage: u8 },
+    SnapshotChanged { revision: u64 },
+    HealthdLivenessChanged { alive: bool },
+    NavigationGesture { gesture: str, boottime_us: u64, source: str },
+    Samples { samples: Vec<Sample> },
+    TagDetected { uid: str, records: Vec<str> },
+    StatusChanged { video_changed: bool, hid_changed: bool },
+    HidControlChanged { holder: str, previous: str, reason: str },
+    HidPointerMoved { x: u32, y: u32, holder: str, label: str },
+    Fault3v3Changed { fault: bool },
+    Fault5vChanged { fault: bool }
+}
+
+fn Bus.listen(b: Bus, rule: str) needs { Device } fails { Error } {
+    provide { std.mem.Arena } {
+        transport(Device.add_match(b.handle,0,c_string(rule)?,0,0))?
+    }
+}
+
+/// Install matches before fetching snapshots or claiming the IMU. On failure
+/// discard this connection. Match rules live until the connection closes.
+pub fn Bus.subscribe(mut b: Bus) needs { Device } fails { Error } {
+    if b.subscribed { return }
+    b.listen("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='ai.pamir.Lapis1'")?
+    b.listen("type='signal',sender='ai.pamir.Lapis1',path_namespace='/ai/pamir/Lapis1'")?
+    let m = b.request(Address { dest:"org.freedesktop.DBus", path:"/org/freedesktop/DBus", interface:"org.freedesktop.DBus" },
+        "GetNameOwner",[.Text("ai.pamir.Lapis1")],"s",3000000)?
+    defer m.close()
+    b.owner = m.text()?
+    b.subscribed = true
+}
+
+/// Wait for bus activity, including unrelated messages. Drain next_signal first.
+pub fn Bus.wait(b: Bus, timeout_us: u64) -> bool needs { Device } fails { Error } {
+    let rc = Device.wait(b.handle,timeout_us)
+    transport(rc)?
+    rc > 0
+}
+
+/// Nonblocking. A service change invalidates cached state and all grants.
+pub fn Bus.next_signal(mut b: Bus) -> Option<Signal> needs { Device } fails { Error } {
+    if !b.subscribed { fail invalid("subscribe first") }
+    loop {
+        let ptr: u64 = 0
+        let rc = Device.process(b.handle,mut ptr)
+        transport(rc)?
+        if rc == 0 { return .None }
+        if ptr == 0 { continue }
+        let m = Message { ptr }
+        defer m.close()
+        let kind: u8 = 0
+        if Device.message_type(ptr,mut kind) < 0 || kind != 4 { continue }
+        let interface = copy_string(Device.interface(ptr))?
+        if interface == "org.freedesktop.DBus.Local" { fail Error { name: "Disconnected" } }
+        let sender = copy_string(Device.sender(ptr)) ?? continue
+        let member = copy_string(Device.member(ptr))?
+        if sender == "org.freedesktop.DBus" && interface == sender && member == "NameOwnerChanged" {
+            if m.text()? != "ai.pamir.Lapis1" { continue }
+            let previous = m.text()?
+            b.owner = m.text()?
+            return .Some(.OwnerChanged { previous: previous, current: b.owner.clone() })
+        }
+        // Directed signals can arrive even without a matching broadcast rule.
+        if sender != b.owner || sender.is_empty() { continue }
+        let path = copy_string(Device.path(ptr))?
+        if interface == "org.freedesktop.DBus.Properties" && member == "PropertiesChanged" {
+            let name = m.text()?
+            if name == "ai.pamir.Lapis1.Kvm" && path == object_path("Kvm") ||
+                name == "ai.pamir.Lapis1.GpioExpansion1" && path == object_path("GpioExpansion1") {
+                return .Some(m.changes(name)?)
+            }
+            continue
+        }
+        if !interface.starts_with("ai.pamir.Lapis1.") { continue }
+        let short = interface["ai.pamir.Lapis1.".len()..interface.len()]
+        if path != object_path(short) { continue }
+        if m.signal("$short.$member")? is .Some(event) { return .Some(event) }
+    }
+}
+
+fn Message.changes(m: Message, name: str) -> Signal needs { Device } fails { Error } {
+    let changed: Vec<str> = []
+    m.enter(97)?
+    while m.more()? {
+        m.enter(101)?
+        changed.push(m.text()?)
+        if Device.skip(m.ptr,c"v") <= 0 { fail malformed() }
+        m.leave()?
+    }
+    m.leave()?
+    .PropertiesChanged { interface: name.clone(), changed: changed, invalidated: m.strings()? }
+}
+
+fn Message.signal(m: Message, name: str) -> Option<Signal> needs { Device } fails { Error } {
+    match name {
+        "Battery.ChargingStateChanged" => .Some(.ChargingStateChanged { state: m.text()?, percentage: m.byte()? })
+        "Storage.SnapshotChanged" => .Some(.SnapshotChanged { revision: m.long()? })
+        "Power.HealthdLivenessChanged" => .Some(.HealthdLivenessChanged { alive: m.boolean()? })
+        "Fingerprint.NavigationGesture" => .Some(.NavigationGesture { gesture: m.text()?, boottime_us: m.long()?, source: m.text()? })
+        "Imu.Samples" => .Some(.Samples { samples: m.samples()? })
+        "Nfc.TagDetected" => .Some(.TagDetected { uid: m.text()?, records: m.strings()? })
+        "Kvm.StatusChanged" => .Some(.StatusChanged { video_changed: m.boolean()?, hid_changed: m.boolean()? })
+        "Kvm.HidControlChanged" => .Some(.HidControlChanged { holder: m.text()?, previous: m.text()?, reason: m.text()? })
+        "Kvm.HidPointerMoved" => .Some(.HidPointerMoved { x: m.uint()?, y: m.uint()?, holder: m.text()?, label: m.text()? })
+        "Expander.Expander3v3FaultChanged" => .Some(.Fault3v3Changed { fault: m.boolean()? })
+        "Expander.Expander5vFaultChanged" => .Some(.Fault5vChanged { fault: m.boolean()? })
+        _ => .None
+    }
+}

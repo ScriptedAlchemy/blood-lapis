@@ -1,0 +1,55 @@
+namespace lapis
+
+pub struct Lights { preset: str, playback: str, interval_ms: u16, rail: str, count: u32 }
+
+pub fn Bus.lights(b: Bus) -> Lights needs { Device } fails { Error } {
+    let m = b.properties("Led")?
+    defer m.close()
+    Lights {
+        preset: m.field("CurrentPreset")?.text()?, playback: m.field("PlaybackState")?.text()?,
+        interval_ms: m.field("StepIntervalMs")?.word()?, rail: m.field("RailState")?.text()?,
+        count: m.field("NumLeds")?.uint()?
+    }
+}
+
+fn valid_ttl(ms: u32) -> bool { ms >= 1000 && ms <= 60000 }
+
+pub fn Bus.acquire_led(b: Bus, w: Window, ttl_ms: u32) -> u64 needs { Device } fails { Error } {
+    if !valid_ttl(ttl_ms) || w.grant.token == 0 || w.presented == 0 { fail invalid("LED TTL or no presented frame") }
+    let m = b.call("LedControl","Acquire",[.Uint(w.grant.window),.Uint(w.grant.generation),.Uint(ttl_ms)],"t")?
+    defer m.close()
+    m.long()?
+}
+
+pub fn Bus.renew_led(b: Bus, token: u64, ttl_ms: u32) needs { Device } fails { Error } {
+    if !valid_ttl(ttl_ms) { fail invalid("LED TTL") }
+    b.send("LedControl","Renew",[.Long(token),.Uint(ttl_ms)])?
+}
+
+pub fn Bus.release_led(b: Bus, token: u64) needs { Device } fails { Error } {
+    b.send("LedControl","Release",[.Long(token)])?
+}
+
+pub fn Bus.start_preset(b: Bus, token: u64, level: u8, color: str, repeat: bool) needs { Device } fails { Error } {
+    if level > 8 || (color != "blue" && color != "amber" && color != "red") { fail invalid("LED preset") }
+    b.send("LedControl","StartPreset",[.Long(token),.Byte(level),.Text(color.clone()),.Bool(repeat)])?
+}
+
+pub fn Bus.start_preset_hsv(b: Bus, token: u64, level: u8, hue: u16, saturation: u8, value: u8, repeat: bool) needs { Device } fails { Error } {
+    if level > 8 || hue >= 360 { fail invalid("LED HSV preset") }
+    b.send("LedControl","StartPresetHsv",[.Long(token),.Byte(level),.Word(hue),.Byte(saturation),.Byte(value),.Bool(repeat)])?
+}
+
+pub fn Bus.set_pixels(b: Bus, token: u64, pixels: Vec<Rgb>) needs { Device } fails { Error } {
+    if pixels.len() != 8 { fail invalid("expected 8 RGB pixels") }
+    b.send("LedControl","SetPixels",[.Long(token),.Pixels(pixels.clone())])?
+}
+
+pub fn Bus.set_brightness(b: Bus, token: u64, brightness: u8) needs { Device } fails { Error } {
+    b.send("LedControl","SetBrightness",[.Long(token),.Byte(brightness)])?
+}
+
+pub fn Bus.set_step_interval(b: Bus, token: u64, ms: u16) needs { Device } fails { Error } {
+    if ms < 5 || ms > 50 { fail invalid("LED interval") }
+    b.send("LedControl","SetStepInterval",[.Long(token),.Word(ms)])?
+}

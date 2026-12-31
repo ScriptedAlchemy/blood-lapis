@@ -1,0 +1,124 @@
+namespace lapis
+
+pub struct Kvm {
+    hid_available: bool, armed: bool, holder: str, label: str, remaining_ms: u32, usb_connected: bool,
+    video_available: bool, signal_present: bool, width: u32, height: u32, frame_rate_millihz: u32
+}
+
+pub fn Bus.kvm(b: Bus) -> Kvm needs { Device } fails { Error } {
+    let m = b.properties("Kvm")?
+    defer m.close()
+    let label = if m.find("HidArmedByLabel")? { m.text()? } else { "" }
+    Kvm {
+        hid_available: m.field("HidAvailable")?.boolean()?, armed: m.field("HidArmed")?.boolean()?,
+        holder: m.field("HidArmedBy")?.text()?, label, remaining_ms: m.field("HidArmRemainingMs")?.uint()?,
+        usb_connected: m.field("HidUsbConnected")?.boolean()?, video_available: m.field("VideoAvailable")?.boolean()?,
+        signal_present: m.field("VideoSignalPresent")?.boolean()?, width: m.field("VideoWidth")?.uint()?,
+        height: m.field("VideoHeight")?.uint()?, frame_rate_millihz: m.field("VideoFrameRateMilliHz")?.uint()?
+    }
+}
+
+pub struct Capture {
+    width: u32, height: u32, jpeg: Vec<u8>,
+    frame_id: Option<u64> = .None, monotonic_us: Option<u64> = .None
+}
+
+pub fn Bus.capture_frame(b: Bus, max_width: u32, metadata: bool = false) -> Capture needs { Device } fails { Error } {
+    let method = if metadata { "CaptureFrameWithMetadata" } else { "CaptureFrame" }
+    let signature = if metadata { "ttuuay" } else { "uuay" }
+    let m = b.call("Kvm",method,[.Uint(max_width)],signature,6000000)?
+    defer m.close()
+    let frame_id: Option<u64> = if metadata { .Some(m.long()?) } else { .None }
+    let monotonic_us: Option<u64> = if metadata { .Some(m.long()?) } else { .None }
+    let width = m.uint()?
+    let height = m.uint()?
+    if width == 0 || height == 0 { fail malformed() }
+    Capture { width, height, jpeg: m.bytes()?, frame_id, monotonic_us }
+}
+
+@derive(Copy)
+pub struct Point { x: u32, y: u32 }
+
+/// Coordinates refer to the JPEG returned in this same capture.
+pub fn Capture.point(c: Capture, x: u32, y: u32) -> Point fails { Error } {
+    if x >= c.width || y >= c.height { fail invalid("outside captured image") }
+    Point {
+        x: (x.to_u64()*4096/c.width.to_u64()).to_u32(),
+        y: (y.to_u64()*4096/c.height.to_u64()).to_u32()
+    }
+}
+
+/// Taking an arm can preempt another controller. Use extend_hid to renew.
+pub fn Bus.arm_hid(b: Bus, ttl_ms: u32) -> u32 needs { Device } fails { Error } {
+    let m = b.call("Kvm","ArmHid",[.Uint(ttl_ms)],"u")?
+    defer m.close()
+    m.uint()?
+}
+
+pub fn Bus.arm_hid_as(b: Bus, ttl_ms: u32, label: str) -> u32 needs { Device } fails { Error } {
+    if label.len() > 128 { fail invalid("HID label") }
+    let m = b.call("Kvm","ArmHidAs",[.Uint(ttl_ms),.Text(label.clone())],"u")?
+    defer m.close()
+    m.uint()?
+}
+
+pub fn Bus.extend_hid(b: Bus, ttl_ms: u32) -> u32 needs { Device } fails { Error } {
+    let m = b.call("Kvm","ExtendHid",[.Uint(ttl_ms)],"u")?
+    defer m.close()
+    m.uint()?
+}
+
+pub fn Bus.disarm_hid(b: Bus) needs { Device } fails { Error } {
+    b.send("Kvm","DisarmHid",[])?
+}
+
+pub fn Bus.send_keyboard_report(b: Bus, report: Vec<u8>) needs { Device } fails { Error } {
+    if report.len() != 8 { fail invalid("expected 8 HID bytes") }
+    b.send("Kvm","SendKeyboardReport",[.Bytes(report.clone())])?
+}
+
+pub fn Bus.tap_key(b: Bus, key: str, modifiers: Vec<str>, press_ms: u32) needs { Device } fails { Error } {
+    b.send("Kvm","TapKey",[.Text(key.clone()),.Strings(modifiers.clone()),.Uint(press_ms)])?
+}
+
+fn valid_text(text: str) -> bool {
+    if text.len() > 1024 { return false }
+    for c in text.chars() {
+        if (c < 32 || c > 126) && c != 9 && c != 10 && c != 13 { return false }
+    }
+    true
+}
+
+pub fn Bus.send_text(b: Bus, text: str, delay_ms: u32) -> u32 needs { Device } fails { Error } {
+    if !valid_text(text) { fail invalid("HID text") }
+    let timeout = 5000000 + text.len()*(50000+std.num.min(delay_ms,1000).to_u64()*1000)
+    let m = b.call("Kvm","SendText",[.Text(text.clone()),.Uint(delay_ms)],"u",timeout)?
+    defer m.close()
+    m.uint()?
+}
+
+fn delta(n: i16) -> bool { n >= -127 && n <= 127 }
+
+pub fn Bus.send_relative_mouse(b: Bus, buttons: u8, dx: i16, dy: i16, wheel: i16) needs { Device } fails { Error } {
+    if buttons > 7 || !delta(dx) || !delta(dy) || !delta(wheel) { fail invalid("relative mouse") }
+    b.send("Kvm","SendRelativeMouse",[.Byte(buttons),.Short(dx),.Short(dy),.Short(wheel)])?
+}
+
+pub fn Bus.send_absolute_mouse(b: Bus, buttons: u8, point: Point, wheel: i16) needs { Device } fails { Error } {
+    if buttons > 7 || point.x > 4095 || point.y > 4095 || !delta(wheel) { fail invalid("absolute mouse") }
+    b.send("Kvm","SendAbsoluteMouse",[.Byte(buttons),.Uint(point.x),.Uint(point.y),.Short(wheel)])?
+}
+
+pub fn Bus.click_absolute(b: Bus, button: u8, point: Point, count: u8, hold_ms: u32) needs { Device } fails { Error } {
+    if button == 0 || button > 7 || point.x > 4095 || point.y > 4095 || count < 1 || count > 3 { fail invalid("click") }
+    b.send("Kvm","ClickAbsolute",[.Byte(button),.Uint(point.x),.Uint(point.y),.Byte(count),.Uint(hold_ms)],5000000)?
+}
+
+test "KVM converts original image coordinates and validates the US layout" {
+    let frame = Capture { width: 1280, height: 720, jpeg: [] }
+    let p = frame.point(640,719)?
+    assert p.x == 2048 && p.y == 4090
+    assert (try frame.point(1280,0)).is_err()
+    assert valid_text("A\t\r\n~") && !valid_text("é") && !valid_text("a\u{7f}")
+    assert delta(-127) && !delta(-128) && !delta(128)
+}
