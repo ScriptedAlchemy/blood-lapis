@@ -1,0 +1,123 @@
+namespace lapis
+
+@derive(Copy)
+pub struct Problem {}
+
+/// Lapis Linux ABI. Pointers are opaque handles. Each resource has one owner.
+pub extern service Device {
+    fn copy(@ptr mut out: [u8], ptr: u64, n: u64) -> u64 = "memcpy"
+    fn pair(domain: i32, kind: i32, proto: i32, @ptr mut pair: [i32]) -> i32 = "socketpair"
+    fn close(fd: i32) -> i32 = "close"
+    fn recv(fd: i32, @ptr mut data: [u8], len: u64, flags: i32) -> i64 fails { std.os.Errno } = "recv"
+    fn send(fd: i32, @ptr data: [u8], len: u64, flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn connect(mut bus: u64) -> i32 = "sd_bus_open_system"
+    fn disconnect(bus: u64) -> u64 = "sd_bus_unref"
+    fn create(bus: u64, mut msg: u64, dest: std.ffi.CStr, path: std.ffi.CStr, interface: std.ffi.CStr, method: std.ffi.CStr) -> i32 = "sd_bus_message_new_method_call"
+    fn append(msg: u64, kind: i8, value: u64) -> i32 = "sd_bus_message_append_basic"
+    fn append_fd(msg: u64, kind: i8, mut fd: i32) -> i32 = "sd_bus_message_append_basic"
+    fn call(bus: u64, msg: u64, timeout: u64, error: u64, mut reply: u64) -> i32 = "sd_bus_call"
+    fn read(msg: u64, kind: i8, mut value: u64) -> i32 = "sd_bus_message_read_basic"
+    fn drop_msg(msg: u64) -> u64 = "sd_bus_message_unref"
+    fn length(ptr: u64) -> u64 = "strlen"
+    fn init(argc: u64, argv: u64) = "gst_init"
+    fn pipeline(desc: std.ffi.CStr, error: u64) -> u64 = "gst_parse_launch"
+    fn lookup(pipe: u64, name: std.ffi.CStr) -> u64 = "gst_bin_get_by_name"
+    fn state(pipe: u64, state: i32) -> i32 = "gst_element_set_state"
+    fn release(obj: u64) = "g_object_unref"
+    fn sample(sink: u64, timeout: u64) -> u64 = "gst_app_sink_try_pull_sample"
+    fn ended(sink: u64) -> i32 = "gst_app_sink_is_eos"
+    fn buffer(sample: u64) -> u64 = "gst_sample_get_buffer"
+    fn size(buffer: u64) -> u64 = "gst_buffer_get_size"
+    fn extract(buffer: u64, offset: u64, @ptr mut data: [u8], len: u64) -> u64 = "gst_buffer_extract"
+    fn unref(sample: u64) = "gst_sample_unref"
+}
+
+pub fn system_query(args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/busctl")
+    cmd.args = args.clone()
+    cmd.timeout_ns = 650000000
+    let out = std.sys.Process.run(cmd) ?? return ""
+    out.stdout.trim()
+}
+
+pub fn route() -> str needs { std.sys.Process } {
+    let audio = system_query(["--timeout=450ms","get-property","ai.pamir.Lapis1","/ai/pamir/Lapis1/Audio","ai.pamir.Lapis1.Audio","MicMuted","ActiveSource"])
+    for name in ["Builtin","Bluetooth","Display"] {
+        if audio == "b false\ns \"$name\"" { return name.clone() }
+    }
+    ""
+}
+
+pub fn window_query(method: str) -> str needs { std.sys.Process } {
+    system_query(["--timeout=450ms","call","ai.pamir.Lapis1","/ai/pamir/Lapis1/AppWindowManager","ai.pamir.Lapis1.AppWindowManager",method.clone()])
+}
+
+fn create_window(fd: i32, title: str, icon_name: str) -> str needs { Device, std.sys.Process } fails { Problem } {
+    if !window_query("GetCapabilities").contains(" 1 400 240 50 \"MONO_1BPP_MSB_FIRST\"") ||
+        window_query("GetChromeCapabilities") != "qqqqq 4 0 215 400 25" || window_query("GetInputCapabilities") != "u 3" { fail Problem {} }
+    let icons = window_query("ListIcons")
+    if title.is_empty() || title.len() > 30 || icon_name.is_empty() { fail Problem {} }
+    for c in title.chars() { if c < 32 || c > 126 { fail Problem {} } }
+    for c in icon_name.chars() { if c < 48 || c > 122 || (c > 57 && c < 65) || (c > 90 && c < 97) { fail Problem {} } }
+    if !icons.contains("\"$icon_name\"") { fail Problem {} }
+    let bus: u64 = 0
+    if Device.connect(mut bus) < 0 { fail Problem {} }
+    defer { let _ = Device.disconnect(bus) }
+    let msg: u64 = 0
+    if Device.create(bus,mut msg,c"ai.pamir.Lapis1",c"/ai/pamir/Lapis1/AppWindowManager",c"ai.pamir.Lapis1.AppWindowManager",c"CreateWindow") < 0 { fail Problem {} }
+    defer { let _ = Device.drop_msg(msg) }
+    provide { std.mem.Arena } {
+        let app = std.ffi.CStr.from_str(title) catch { std.Malformed { .. } => fail Problem {} }
+        let icon = std.ffi.CStr.from_str(icon_name) catch { std.Malformed { .. } => fail Problem {} }
+        if Device.append(msg,115,app.as_ptr()) < 0 || Device.append(msg,115,icon.as_ptr()) < 0 { fail Problem {} }
+    }
+    let handle = fd
+    let reply: u64 = 0
+    if Device.append_fd(msg,104,mut handle) < 0 || Device.call(bus,msg,2000000,0,mut reply) < 0 { fail Problem {} }
+    defer { let _ = Device.drop_msg(reply) }
+    let ptr: u64 = 0
+    if Device.read(reply,111,mut ptr) <= 0 || ptr == 0 { fail Problem {} }
+    let n = Device.length(ptr)
+    let bytes = Vec.filled<u8>(n,0)
+    let _ = Device.copy(mut bytes,ptr,n)
+    std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail Problem {} }
+}
+
+pub struct Mic { pipe: u64, sink: u64 }
+
+pub fn Mic.open() -> Mic needs { Device } fails { Problem } {
+    Device.init(0,0)
+    let pipe = Device.pipeline(c"pulsesrc server=unix:/run/lapis-audio/pulse ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,channels=1,rate=16000 ! appsink name=pcm max-buffers=32 sync=false",0)
+    if pipe == 0 { fail Problem {} }
+    let sink = Device.lookup(pipe,c"pcm")
+    let m = Mic { pipe,sink }
+    if sink == 0 || Device.state(pipe,4) == 0 {
+        m.close()
+        fail Problem {}
+    }
+    m
+}
+
+pub fn Mic.close(m: Mic) needs { Device } {
+    let _ = Device.state(m.pipe,1)
+    if m.sink != 0 { Device.release(m.sink) }
+    Device.release(m.pipe)
+}
+
+pub fn Mic.pull(m: Mic, mut out: std.bytes.Bytes) needs { Device } fails { Problem } {
+    for _ in 0..32 {
+        let sample = Device.sample(m.sink,0)
+        if sample == 0 {
+            if Device.ended(m.sink) != 0 { fail Problem {} }
+            break
+        }
+        defer Device.unref(sample)
+        let buf = Device.buffer(sample)
+        if buf == 0 { fail Problem {} }
+        let n = Device.size(buf)
+        if n == 0 || n > 64000 { fail Problem {} }
+        let bytes = Vec.filled<u8>(n,0)
+        if Device.extract(buf,0,mut bytes,n) != n { fail Problem {} }
+        out.push_bytes(bytes)
+    }
+}

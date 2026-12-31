@@ -1,0 +1,146 @@
+namespace lapis
+
+/// A grant belongs to one visibility generation. Events from an older grant
+/// cannot authorize a frame or deliver input to a newly foregrounded app.
+@derive(Copy, Eq)
+pub struct Grant {
+    window: u32 = 0,
+    generation: u32 = 0,
+    visibility: u32 = 0,
+    token: u64 = 0
+}
+
+@derive(Copy)
+pub struct Event {
+    kind: u16 = 0,
+    flags: u16 = 0,
+    sequence: u64 = 0,
+    stamp: u64 = 0
+}
+
+pub const VISIBLE: u16 = 2
+pub const REQUEST: u16 = 3
+pub const PRESENTED: u16 = 4
+pub const DROPPED: u16 = 5
+pub const CLOSING: u16 = 6
+pub const BACK: u16 = 7
+pub const INPUT: u16 = 8
+
+pub struct Window {
+    fd: i32,
+    path: str,
+    grant: Grant = Grant {},
+    requested: bool = false,
+    sequence: u64 = 0
+}
+
+pub fn Window.open(title: str, icon: str) -> Window needs { Device, std.sys.Process } fails { Problem } {
+    let pair = Vec.filled<i32>(2,0)
+    // AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC.
+    if Device.pair(1,526341,0,mut pair) != 0 { fail Problem {} }
+    defer { let _ = Device.close(pair[1]) }
+    errdefer { let _ = Device.close(pair[0]) }
+    Window { fd: pair[0], path: create_window(pair[1], title, icon)? }
+}
+
+pub fn Window.close(w: Window) needs { Device } {
+    let _ = Device.close(w.fd)
+}
+
+pub fn Window.focused(w: Window) -> bool needs { std.sys.Process } {
+    w.grant.token != 0 && window_query("GetPresentationState").contains(" \"window\" \"${w.path}\" ")
+}
+
+pub fn Window.decode(mut w: Window, data: [u8]) -> Event fails { Problem } {
+    if data.len() != 56 || std.bytes.load_u32_le(data,0) != 0x5746504c ||
+        std.bytes.load_u16_le(data,4) != 1 || std.bytes.load_u16_le(data,8) != 56 ||
+        std.bytes.load_u64_le(data,48) != 0 { fail Problem {} }
+    let grant = Grant {
+        window: std.bytes.load_u32_le(data,12), generation: std.bytes.load_u32_le(data,16),
+        visibility: std.bytes.load_u32_le(data,20), token: std.bytes.load_u64_le(data,32)
+    }
+    let e = Event {
+        kind: std.bytes.load_u16_le(data,6), flags: std.bytes.load_u16_le(data,10),
+        sequence: std.bytes.load_u64_le(data,24), stamp: std.bytes.load_u64_le(data,40)
+    }
+    if e.kind < VISIBLE || e.kind > INPUT { fail Problem {} }
+    if e.kind == CLOSING { w.requested = false; w.grant = Grant {}; return e }
+    if e.kind == VISIBLE {
+        if (e.flags & 1 != 0) != (grant.token != 0) { fail Problem {} }
+        w.grant = grant
+        w.requested = false
+    } else if w.grant.token == 0 || grant != w.grant {
+        return Event {}
+    } else if e.kind == REQUEST { w.requested = true }
+    e
+}
+
+/// Return kind zero when there is no event. A peer close is final.
+pub fn Window.next(mut w: Window) -> Event needs { Device } fails { Problem } {
+    let data = Vec.filled<u8>(57,0)
+    let n = Device.recv(w.fd,mut data,57,0x40000040) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN || code == std.os.EINTR { return Event {} }
+            fail Problem {}
+        }
+    }
+    if n == 0 { return Event { kind: CLOSING } }
+    w.decode(data[0..n.to_u64()])?
+}
+
+pub fn Window.packet(w: Window, frame: [u8], take_back: bool) -> Vec<u8> fails { Problem } {
+    if !w.requested || w.grant.token == 0 || frame.len() != 12000 { fail Problem {} }
+    let msg = std.bytes.Bytes.with_capacity(12056)
+    msg.push_str("LPFW")
+    msg.push_u16_le(1)
+    msg.push_u16_le(1)
+    msg.push_u16_le(56)
+    msg.push_u16_le(if take_back { 11 } else { 13 })
+    msg.push_u32_le(w.grant.window)
+    msg.push_u32_le(w.grant.generation)
+    msg.push_u32_le(w.grant.visibility)
+    msg.push_u64_le(w.sequence+1)
+    msg.push_u64_le(w.grant.token)
+    msg.push_u64_le(0)
+    msg.push_u32_le(12000)
+    msg.push_u32_le(0)
+    msg.push_bytes(frame)
+    std.bytes.Bytes.into_vec(move msg)
+}
+
+/// A socket write only submits a frame. Wait for PRESENTED before accepting
+/// input that depends on what the user saw. Retry a blocked write later.
+pub fn Window.submit(mut w: Window, frame: [u8], take_back: bool) -> bool needs { Device } fails { Problem } {
+    let msg = w.packet(frame,take_back)?
+    let n = Device.send(w.fd,msg,msg.len(),0x4040) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN || code == std.os.EINTR { return false }
+            fail Problem {}
+        }
+    }
+    if n != 12056 { fail Problem {} }
+    w.requested = false
+    w.sequence += 1
+    true
+}
+
+test "wire format, stale grants and hiding" {
+    let w = Window { fd:-1, path:"", requested:true, grant: Grant { token:19, window:1, generation:2, visibility:3 } }
+    let p = w.packet(Vec.filled<u8>(12000,255),true)?
+    assert p.len() == 12056 && p[10] == 11
+    assert std.bytes.load_u64_le(p,32) == 19 && std.bytes.load_u32_le(p,48) == 12000
+    let e = p.slice(0,56)
+    e[6] = 3
+    e[10] = 0
+    e[48] = 0
+    e[49] = 0
+    w.requested = false
+    e[32] = 20
+    assert w.decode(e)?.kind == 0 && !w.requested
+    e[32] = 19
+    assert w.decode(e)?.kind == REQUEST && w.requested
+    e[32] = 0
+    e[6] = 2
+    assert w.decode(e)?.kind == VISIBLE && !w.requested
+    assert (w.packet(p,false) ?? []).is_empty()
+}

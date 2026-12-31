@@ -1,0 +1,84 @@
+namespace lapis
+
+pub fn pack(pixels: [u8]) -> Vec<u8> {
+    let frame = Vec.filled<u8>(12000,255)
+    if pixels.len() != 96000 { return [] }
+    for i in 0..12000 {
+        let bits: u8 = 0
+        for j in 0..8 {
+            bits = bits << 1
+            if pixels[i*8+j] < 128 { bits = bits | 1 }
+        }
+        frame[i] = bits
+    }
+    frame
+}
+
+pub extern service Ink {
+    fn surface(format: i32, w: i32, h: i32) -> u64 = "cairo_image_surface_create"
+    fn create(surface: u64) -> u64 = "cairo_create"
+    fn destroy(ctx: u64) = "cairo_destroy"
+    fn finish(surface: u64) = "cairo_surface_destroy"
+    fn data(surface: u64) -> u64 = "cairo_image_surface_get_data"
+    fn flush(surface: u64) = "cairo_surface_flush"
+    fn font(ctx: u64, font: std.ffi.CStr, slant: i32, weight: i32) = "cairo_select_font_face"
+    fn size(ctx: u64, size: f64) = "cairo_set_font_size"
+    fn at(ctx: u64, x: f64, y: f64) = "cairo_move_to"
+    fn text(ctx: u64, text: std.ffi.CStr) = "cairo_show_text"
+    fn rect(ctx: u64, x: f64, y: f64, w: f64, h: f64) = "cairo_rectangle"
+    fn fill(ctx: u64) = "cairo_fill"
+    fn extents(ctx: u64, text: std.ffi.CStr, @ptr mut size: [f64]) = "cairo_text_extents"
+}
+
+pub fn label(ctx: u64, text: str, y: f64, size: f64) needs { Ink } {
+    provide { std.mem.Arena } {
+        Ink.size(ctx,size)
+        let n = text.floor_char_boundary(std.num.min(text.len(),120))
+        let line = text.clone()
+        loop {
+            if n < text.len() { line = "${text[0..n]}..." }
+            let name = std.ffi.CStr.from_str(line) ?? return
+            let ext = Vec.filled<f64>(6,0.0)
+            Ink.extents(ctx,name,mut ext)
+            if ext[4] <= 378.0 || n == 0 {
+                Ink.at(ctx,10.0,y)
+                Ink.text(ctx,name)
+                return
+            }
+            n = text.floor_char_boundary(n-1)
+        }
+    }
+}
+
+
+pub struct Canvas { surface: u64, ctx: u64 }
+
+pub fn Canvas.open() -> Canvas needs { Ink } {
+    let surface = Ink.surface(2,400,240)
+    let ctx = Ink.create(surface)
+    Ink.font(ctx,c"Liberation Sans",0,1)
+    Canvas { surface,ctx }
+}
+
+pub fn Canvas.close(c: Canvas) needs { Ink } {
+    Ink.destroy(c.ctx)
+    Ink.finish(c.surface)
+}
+
+pub fn Canvas.frame(c: Canvas) -> Vec<u8> needs { Ink, Device } fails { Problem } {
+    let surface = c.surface
+    Ink.flush(surface)
+    let p = Ink.data(surface)
+    if p == 0 { fail Problem {} }
+    let pixels = Vec.filled<u8>(96000,0)
+    let _ = Device.copy(mut pixels,p,96000)
+    pack(pixels)
+}
+
+test "Pamir monochrome bit order" {
+    let pixels = Vec.filled<u8>(96000,0)
+    pixels[0] = 255
+    pixels[95999] = 255
+    let bits = pack(pixels)
+    assert bits[0] == 127 && bits[11999] == 254
+}
