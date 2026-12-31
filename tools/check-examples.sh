@@ -41,7 +41,7 @@ for program in "$tmp"/programs/*.blood; do
     count=$((count + 1))
     name=$(basename "$program" .blood)
     cp "$program" example/example.blood
-    if blood --db "$tmp/db" build example.main --target linux-arm64 --emit ir --offline -o "$tmp/ir-$name"; then
+    if BLOOD_CPU=generic blood --db "$tmp/db" build example.main --target linux-arm64 --emit ir --offline -o "$tmp/ir-$name"; then
         echo "README example $name: ok"
     else
         echo "README example $name: FAILED" >&2

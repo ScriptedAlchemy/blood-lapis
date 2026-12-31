@@ -18,7 +18,7 @@ cd example
 blood pkg add github:ScriptedAlchemy/blood-lapis@REV --name lapis --caps Process --allow-ffi
 ```
 
-Build for the device's Linux ARM64 environment. Use `BLOOD_CPU=generic` for hardware without ARM dot-product instructions. The target needs the matching shared libraries. Audio also needs the GStreamer PulseAudio plugins.
+Build for Linux ARM64 with `BLOOD_CPU=generic`. Blood's default ARM64 build enables instructions that can cause an illegal instruction on Lapis One. The target needs the matching shared libraries. Audio also needs the GStreamer PulseAudio plugins.
 
 ## Read the battery
 
@@ -37,7 +37,11 @@ pub fn main() fails { lapis.Error, std.sys.IoError } {
 }
 ```
 
-On a Lapis with the build tools installed, run `BLOOD_CPU=generic blood run`. If you build elsewhere, copy the Linux ARM64 executable to the device and run it there.
+On a Lapis with the build tools installed, run `BLOOD_CPU=generic blood run`. On a Linux ARM64 builder, build the executable and copy it to your device.
+
+```sh
+BLOOD_CPU=generic blood build example.main -o example-app
+```
 
 ## Draw a frame
 
