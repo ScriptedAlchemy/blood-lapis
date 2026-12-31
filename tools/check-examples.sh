@@ -30,7 +30,7 @@ sed '/^ *toolchain:/d' "$root/package.blood" > "$tmp/work/lapis/package.blood"
 cat > "$tmp/work/example/package.blood" <<'EOF'
 Package {
     name: "example"
-    deps: [Dep { name: "lapis", source: .Path { path: "../lapis" }, allow_ffi: true, caps: [.Process] }]
+    deps: [Dep { name: "lapis", source: .Path { path: "../lapis" }, allow_ffi: true, caps: [.Process, .Fs] }]
 }
 EOF
 

@@ -129,6 +129,8 @@ Save the old bytes before replacing them. `bus.write_ndef(message)` accepts up t
 
 [`lapis.monitor_connected()`](https://docs.pamir.ai/hardware/display) reads the USB 1 DisplayPort connector status with `std.sys.Fs`. When the user requests fullscreen output, `lapis.show_page(uri)` opens Chromium through the system Wayland compositor. Pass an HTTP, HTTPS, or absolute `file:///` URI. The function also needs `std.sys.Process`.
 
+The library and its consumer must both allow `.Fs`. When using these APIs, set `caps: [.Process, .Fs]` on the `lapis` dependency and regenerate the lockfile with `blood pkg lock`.
+
 The new page covers the previous fullscreen window. The user cannot dismiss it from the device. Keep the returned `std.sys.IoChild` and call `child.abort()` when done, or `child.wait()` if the page closes itself. A disconnected monitor fails immediately.
 
 ## KVM

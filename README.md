@@ -83,6 +83,24 @@ pub fn main() -> u8 {
 
 The app submits a frame only when the window manager requests one. It leaves focused input off and lets the system handle Back on releases that support it. See [screen and input](docs/api.md#screen-and-input) to build an interactive app.
 
+## Check an external monitor
+
+The display helpers need filesystem access to read the connector status. On a
+revision with `.Fs` in the library manifest, set `caps: [.Process, .Fs]` on
+the application's `lapis` dependency and run `blood pkg lock`. The older Hello
+pin above predates this support. This query does not open a window.
+
+```blood
+namespace example
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let connected = lapis.monitor_connected()?
+        std.sys.Stdio.eprintln("USB 1 monitor connected: $connected")
+    }
+}
+```
+
 ## Find an API
 
 | Task | Entry points |
