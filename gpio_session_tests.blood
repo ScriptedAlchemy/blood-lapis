@@ -1,0 +1,66 @@
+namespace lapis
+
+priv fn session_with_scripted_peer(script: str) -> GpioSession needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c",script.clone()]
+    cmd.timeout_ns = 2000000000
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?
+    GpioSession { child:move child, buffer:std.bytes.Bytes.new(), state:SessionState {}, outputs:["D5"], initial:Map.new() }
+}
+
+priv fn strict_get_set_peer() -> str {
+    r#"
+echo '{"version":1,"event":"ready","values":{"D5":1}}'
+IFS= read -r line || exit 3
+[ "$line" = '{"version":1,"id":"1","op":"get"}' ] || exit 4
+echo '{"version":1,"event":"edge","pin":"D1","edge":"rising","sequence":1}'
+echo '{"version":1,"event":"result","id":"1","ok":true,"values":{"D5":1}}'
+IFS= read -r line || exit 5
+[ "$line" = '{"version":1,"id":"2","op":"set","values":{"D5":0}}' ] || exit 6
+echo '{"version":1,"event":"result","id":"2","ok":true,"values":{"D5":0}}'
+IFS= read -r line && exit 7
+echo '{"version":1,"event":"released","reason":"stdin_closed"}'
+"#
+}
+
+priv fn silent_release_peer() -> str {
+    r#"
+echo '{"version":1,"event":"ready","values":{"D5":1}}'
+IFS= read -r line && exit 7
+exit 0
+"#
+}
+
+test "a piped session gets, sets and closes with a release receipt" {
+    provide { std.sys.SystemProcess } {
+        let session = session_with_scripted_peer(strict_get_set_peer())?
+        errdefer { let _ = try session.close() }
+        assert session.next(2000)?.event == "ready"
+
+        let read = session.get()?
+        let conflict = try session.get()
+        assert conflict is .Err(e) && e.name == "InvalidArgument"
+        let edge = session.next(2000)?
+        assert edge.event == "edge" && edge.pin == "D1"
+        let sample = session.next(2000)?
+        assert sample.id == read && sample.values.lookup("D5") == .Some(1)
+
+        let values: Map<str,u8> = Map.new()
+        values.insert("D5",0)
+        let write = session.set(values)?
+        let written = session.next(2000)?
+        assert written.id == write && written.values.lookup("D5") == .Some(0)
+        let closed = try session.close()
+        assert closed.is_ok()
+    }
+}
+
+test "closing a piped session without a release receipt fails" {
+    provide { std.sys.SystemProcess } {
+        let session = session_with_scripted_peer(silent_release_peer())?
+        errdefer { let _ = try session.close() }
+        assert session.next(2000)?.event == "ready"
+        let closed = try session.close()
+        assert closed is .Err(e) && e.name == "OutcomeUnknown"
+    }
+}

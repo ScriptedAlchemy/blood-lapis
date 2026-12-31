@@ -108,4 +108,21 @@ blood lint
 sh tools/check-examples.sh
 ```
 
-The tests use local fixtures. The script builds each program above as a separate consumer and emits ARM64 Linux LLVM IR. It needs no device. Native linking and hardware access require the target libraries and permissions.
+The tests use local fixtures, including a shell process on private pipes for GPIO. The script builds each program above as a separate consumer and emits ARM64 Linux LLVM IR. It needs no device.
+
+### Run the Linux integration test
+
+On a Linux builder with the native libraries, install `dbus-daemon` and the Python bindings for GIO. Debian packages them as `dbus-daemon` and `python3-gi`. Run the following commands from the checkout.
+
+```sh
+sh tools/linux/build.sh
+python3 tools/linux/check.py .blood/linux-client
+```
+
+The test starts a private bus and a simulated Lapis service. It checks method signatures and arguments, descriptor transfer, a Cairo frame, signals, service loss, and a remote error. Silent PCM travels through an in-memory GStreamer pipeline. The test needs no Lapis hardware or device permissions.
+
+On a cross-builder, pass `--target linux-arm64` to the build script with a configured Linux toolchain. Copy `.blood/linux-client` and `tools/linux/check.py` to the Linux target. Run `python3 check.py ./linux-client` there.
+
+## Compatibility
+
+This implementation targets [Pamir's version 1 window protocol](https://docs.pamir.ai/hardware/window-protocol) and [audio API](https://docs.pamir.ai/hardware/audio). Inspect the installed release with `lapis hw app-window-manager` and `lapis hw audio`. Packet tests cover stale grants and frame packing. Offscreen drawing and capability reads have run on a Lapis One. Interactive input and microphone use still need hardware verification.

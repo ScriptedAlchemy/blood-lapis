@@ -93,7 +93,9 @@ Send a frame after input even if the picture stays the same. The daemon limits p
 
 [`bus.lights()`](https://docs.pamir.ai/hardware/led-control) reads the preset, playback state, step interval, rail state, and LED count on images with the `Led` interface. Use `LedControl` through the calls below for temporary effects.
 
-After the first `PRESENTED` event, call `bus.acquire_led(window, ttl_ms)`. The returned token belongs to that connection. The permitted TTL is 1,000 through 60,000 ms. A covered window, Stealth, suspend, expiry, or system effects can revoke the grant. A registration delay can briefly produce `AccessDenied`. Leave the screen app running if lights are unavailable.
+After the first `PRESENTED` event, call `bus.acquire_led(window, ttl_ms)`. The returned token belongs to that connection. The permitted TTL is 1,000 through 60,000 ms. A covered window, Stealth, suspend, expiry, or system effects can revoke the grant.
+
+The display can confirm a frame before the LED service registers it. If `org.freedesktop.DBus.Error.AccessDenied` starts with the message `no app window holds the screen: acquire after`, Pamir recommends retrying for up to one second while the same window remains visible. Stop on any other refusal or a visibility change. Leave the screen app running if lights are unavailable.
 
 | Bus call | Effect |
 | --- | --- |
@@ -111,7 +113,7 @@ After the first `PRESENTED` event, call `bus.acquire_led(window, ttl_ms)`. The r
 
 `bus.audio()` returns `volume`, `muted`, `mic_muted`, saved `selected_sink` and `selected_source`, current `active_sink` and `active_source`, and the `dp0_card_index` and `xu316_card_index` card numbers. An absent card reads −1. A missing active endpoint reads as an empty string. These properties emit no change signals.
 
-- **Capture.** Ask for consent. If muted, ask the user to enable the microphone. `bus.open_mic(source)` checks mute and route before starting capture. The older `Mic.open()` starts immediately. `lapis.route()` returns an empty string for muted or unavailable input. Drain `mic.pull(mut bytes)` into a `std.bytes.Bytes` buffer. Close on mute, route change, focus loss, or error.
+- **Capture.** Ask for consent. If muted, ask the user to enable the microphone. `bus.open_mic(source)` checks mute and route before starting capture. The older `Mic.open()` starts immediately. `lapis.route()` returns an empty string for muted or unavailable input. Drain `mic.pull(mut bytes)` into a `std.bytes.Bytes` buffer. The final samples return successfully. The next empty pull reports `Problem` after the stream ends. Close on mute, route change, focus loss, or error.
 - **Playback.** Open `lapis.Speaker.open()`. Feed `speaker.push(pcm)` whole samples in nonempty chunks up to 64,000 bytes. False means the queue is full. Retry that chunk after playback advances. Call `speaker.finish(timeout_ns)` to drain and `speaker.close()` to release the pipeline.
 - **Settings.** Use `bus.get_volume()` for a fresh percentage. The daemon can cache the snapshot volume. Only change settings at the user's request. `set_volume(level)`, `set_mute(muted)`, `set_mic_muted(muted)`, `select_sink(name)`, and `select_source(name)` require hardware client permission. Re-read state after a change.
 

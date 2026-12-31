@@ -1,0 +1,121 @@
+namespace lapis
+
+fn check_window(b: Bus) needs { Device, Ink } fails { Error, Problem } {
+    let window = b.create_window("Fixture","test-icon")?
+    defer window.close()
+    assert window.next()?.kind == VISIBLE
+    assert window.next()?.kind == REQUEST && window.request_serial == 2
+    let canvas = Canvas.open()
+    defer canvas.close()
+    Ink.rect(canvas.ctx,0.0,0.0,8.0,1.0)
+    Ink.fill(canvas.ctx)
+    let frame = canvas.frame()?
+    assert window.submit(frame,true)?
+    let state = b.presentation()?
+    assert state.target.path == window.path
+    assert window.next()?.kind == PRESENTED && window.presented == 1
+    let input = window.next()?
+    assert input.kind == INPUT && input.code() == SWIPE_UP && input.stamp == 987
+    assert window.next()?.kind == 0
+    let token = b.acquire_led(window,1500)?
+    assert token == 4294967301
+    b.renew_led(token,2500)?
+    b.start_preset(token,3,"amber",true)?
+    b.start_preset_hsv(token,4,359,128,200,false)?
+    b.set_pixels(token,Vec.filled<Rgb>(8,Rgb { red:10, green:20, blue:30 }))?
+    b.set_brightness(token,64)?
+    b.set_step_interval(token,8)?
+    b.release_led(token)?
+}
+
+fn check_controls(b: Bus) needs { Device } fails { Error } {
+    assert b.get_volume()? == 77
+    b.set_volume(33)?
+    b.set_mute(true)?
+    b.set_mic_muted(true)?
+    b.select_sink("Bluetooth")?
+    b.select_source("Auto")?
+    let saved = b.read_ndef()?
+    assert saved.len() == 3 && saved[0] == 0 && saved[2] == 255
+    b.write_ndef([])?
+    b.write_ndef(saved)?
+    let frame = b.capture_frame(640,true)?
+    assert frame.frame_id == .Some(4294967302) && frame.monotonic_us == .Some(12345)
+    assert frame.width == 640 && frame.height == 360 && frame.jpeg.len() == 4
+    let p = frame.point(320,90)?
+    assert b.arm_hid(1500)? == 1500
+    assert b.arm_hid_as(2000,"Fixture")? == 2000
+    b.send_keyboard_report(Vec.filled<u8>(8,0))?
+    b.tap_key("enter",["ctrl","shift"],50)?
+    assert b.send_text("abc",20)? == 3
+    b.send_relative_mouse(0,-127,9,-1)?
+    b.send_absolute_mouse(1,p,-3)?
+    b.click_absolute(1,p,2,40)?
+    assert b.extend_hid(2500)? == 2500
+    let lost = try b.extend_hid(3000)
+    assert lost is .Err(e) && e.name == "ai.pamir.Lapis1.Error.Preempted" && e.message == "control changed"
+    b.disarm_hid()?
+}
+
+fn check_signals(mut b: Bus) needs { Device } fails { Error } {
+    let token = b.claim_sensor(20)?
+    assert token == 4294967303
+    assert b.next_signal()? is .Some(.HealthdLivenessChanged(true))
+    let .Some(.ChargingStateChanged { state, percentage }) = b.next_signal()? else { fail malformed() }
+    assert state == "Charging" && percentage == 17
+    let .Some(.SnapshotChanged(revision)) = b.next_signal()? else { fail malformed() }
+    assert revision == 4294967304
+    let .Some(.NavigationGesture { gesture, boottime_us, source }) = b.next_signal()? else { fail malformed() }
+    assert gesture == "Wake" && boottime_us == 987 && source == "wakeup"
+    let .Some(.TagDetected { uid, records }) = b.next_signal()? else { fail malformed() }
+    assert uid == "fixture" && records.len() == 2 && records[1] == "second"
+    let .Some(.StatusChanged { video_changed, hid_changed }) = b.next_signal()? else { fail malformed() }
+    assert video_changed && !hid_changed
+    let .Some(.HidControlChanged { holder, previous, reason }) = b.next_signal()? else { fail malformed() }
+    assert holder == ":1.8" && previous == ":1.7" && reason == "preempted"
+    let .Some(.HidPointerMoved { x, y, label, .. }) = b.next_signal()? else { fail malformed() }
+    assert x == 2048 && y == 1024 && label == "Fixture"
+    assert b.next_signal()? is .Some(.Fault3v3Changed(true))
+    assert b.next_signal()? is .Some(.Fault5vChanged(false))
+    let .Some(.Samples(batch)) = b.next_signal()? else { fail malformed() }
+    assert batch.len() == 1 && batch[0].accel.y == -0.5 && batch[0].orientation.w == 1.0
+    let .Some(.PropertiesChanged { interface, changed, invalidated }) = b.next_signal()? else { fail malformed() }
+    assert interface == "ai.pamir.Lapis1.Kvm" && changed[0] == "HidArmed" && invalidated[0] == "HidArmRemainingMs"
+    b.release_sensor(token)?
+    let .Some(.OwnerChanged { current, .. }) = b.next_signal()? else { fail malformed() }
+    assert current.is_empty()
+}
+
+fn check_audio_stream() needs { Device } fails { Problem } {
+    Device.init(0,0)
+    let pipe = Device.pipeline(c"appsrc name=pcm format=time caps=audio/x-raw,format=S16LE,rate=16000,channels=1,layout=interleaved ! audioconvert ! audioresample ! appsink name=out sync=false wait-on-eos=false",0)
+    if pipe == 0 { fail Problem {} }
+    let speaker = Speaker { pipe, source:Device.lookup(pipe,c"pcm"), bus:Device.gst_bus(pipe) }
+    defer speaker.close()
+    let sink = Device.lookup(pipe,c"out")
+    if sink == 0 { fail Problem {} }
+    defer Device.release(sink)
+    if speaker.source == 0 || speaker.bus == 0 || Device.state(pipe,4) == 0 { fail Problem {} }
+    let mic = Mic { pipe, sink }
+    let pcm = Vec.filled<u8>(64000,0)
+    assert speaker.push(pcm)?
+    speaker.finish(1500000000)?
+    let samples = std.bytes.Bytes.new()
+    mic.pull(mut samples)?
+    assert samples.len() == pcm.len()
+    for value in samples.view_of() { assert value == 0 }
+    assert (try mic.pull(mut samples)).is_err()
+}
+
+pub fn main() fails { Error, Problem } {
+    provide { Device, Ink } {
+        let b = Bus.open()?
+        defer b.close()
+        if b.capabilities()?.icon_sha256 != "private-test-daemon" { fail invalid("expected private test bus") }
+        b.subscribe()?
+        check_window(b)?
+        check_controls(b)?
+        check_signals(mut b)?
+        check_audio_stream()?
+    }
+}

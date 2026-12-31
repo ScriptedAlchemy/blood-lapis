@@ -111,10 +111,11 @@ pub fn Mic.pull(m: Mic, mut out: std.bytes.Bytes) needs { Device } fails { Probl
     if bus == 0 { fail Problem {} }
     defer Device.release(bus)
     check_audio(bus)?
+    let start = out.len()
     for _ in 0..32 {
         let sample = Device.sample(m.sink,0)
         if sample == 0 {
-            if Device.ended(m.sink) != 0 { fail Problem {} }
+            if out.len() == start && Device.ended(m.sink) != 0 { fail Problem {} }
             break
         }
         defer Device.unref(sample)
