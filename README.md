@@ -10,12 +10,12 @@ Use Blood 0.0.28. On a Linux builder, install the development libraries for syst
 sudo apt install libsystemd-dev libcairo2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libglib2.0-dev
 ```
 
-Create a package. Replace `REV` with a full commit hash from this repository. Commit the generated `package.lock` with your application.
+Create a package with the same library revision as the [Hello example](examples/hello/). Commit the generated `package.lock` with your application.
 
 ```sh
 blood new example
 cd example
-blood pkg add github:ScriptedAlchemy/blood-lapis@REV --name lapis --caps Process --allow-ffi
+blood pkg add github:ScriptedAlchemy/blood-lapis@d3d678d183ab6bb265f7136bd125589c5508e0f0 --name lapis --caps Process --allow-ffi
 ```
 
 Build for Linux ARM64 with `BLOOD_CPU=generic`. Blood's default ARM64 build enables instructions that can cause an illegal instruction on Lapis One. The target needs the matching shared libraries. Audio also needs the GStreamer PulseAudio plugins.
@@ -62,15 +62,18 @@ pub fn main() -> u8 {
 		defer page.close()
 		lapis.label(page.ctx, "Hello, Lapis", 90.0, 28.0)
 		let pixels = page.frame() ?? return 3
+		let options = lapis.FrameOptions {
+			back: if window.input_caps & 1 != 0 { .Some(false) } else { .None }
+		}
 		let dirty = true
 		loop {
 			let event = window.next() ?? return 4
 			if event.kind == lapis.CLOSING { return 0 }
-			if event.kind == lapis.VISIBLE || event.kind == lapis.DROPPED || event.kind == lapis.INPUT {
+			if event.kind == lapis.VISIBLE || event.kind == lapis.DROPPED {
 				dirty = true
 			}
 			if dirty && window.requested {
-				if (window.submit(pixels, false) ?? return 5) { dirty = false }
+				if (window.submit_with(pixels, options) ?? return 5) { dirty = false }
 			}
 			if event.kind == 0 { std.time.sleep(std.time.millis(20)) }
 		}
@@ -78,7 +81,7 @@ pub fn main() -> u8 {
 }
 ```
 
-The app submits a frame only when the window manager requests one. The `false` argument leaves single Back to the system. For passive screens, use [explicit frame options](docs/api.md#screen-and-input) to leave focused input off too.
+The app submits a frame only when the window manager requests one. It leaves focused input off and lets the system handle Back on releases that support it. See [screen and input](docs/api.md#screen-and-input) to build an interactive app.
 
 ## Find an API
 
@@ -102,7 +105,7 @@ The library covers interfaces Pamir offers to applications. The system handles f
 ## Verify a checkout
 
 ```sh
-blood test
+blood test --engine native
 blood check
 blood lint
 sh tools/check-examples.sh
@@ -125,7 +128,9 @@ On a cross-builder, pass `--target linux-arm64` to the build script with a confi
 
 ## Compatibility
 
-This implementation targets [Pamir's version 1 window protocol](https://docs.pamir.ai/hardware/window-protocol) and [audio API](https://docs.pamir.ai/hardware/audio). Inspect the installed release with `lapis hw app-window-manager` and `lapis hw audio`. Packet tests cover stale grants and frame packing. Offscreen drawing and capability reads have run on a Lapis One. Interactive input and microphone use still need hardware verification.
+The library targets [Pamir's version 1 window protocol](https://docs.pamir.ai/hardware/window-protocol) and [audio API](https://docs.pamir.ai/hardware/audio). Inspect the installed release with `lapis hw app-window-manager` and `lapis hw audio`.
+
+On a Lapis One, the device checks covered status reads, motion samples, GPIO discovery and DisplayPort detection. The display confirmed a greeting frame. The LED service accepted a dim blue pattern and acknowledged its release. Physical input, audio capture and playback, NFC transfers, GPIO pin I/O, KVM capture and control, and fullscreen pages still need hardware verification.
 
 ## Build the example on a Mac
 
