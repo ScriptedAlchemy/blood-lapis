@@ -19,6 +19,7 @@ awk -v dir="$tmp/programs" '
 
 # Only a workspace root may pin the toolchain, so move the pin there.
 cp "$root"/*.blood "$tmp/work/lapis/"
+cp "$root/package.lock" "$tmp/work/"
 sed '/^ *toolchain:/d' "$root/package.blood" > "$tmp/work/lapis/package.blood"
 {
     echo 'Workspace {'
@@ -29,7 +30,7 @@ sed '/^ *toolchain:/d' "$root/package.blood" > "$tmp/work/lapis/package.blood"
 cat > "$tmp/work/example/package.blood" <<'EOF'
 Package {
     name: "example"
-    deps: [Dep { name: "lapis", source: .Path { path: "../lapis" }, allow_ffi: true, caps: [.Process] }]
+    deps: [Dep { name: "lapis", source: .Path { path: "../lapis" }, allow_ffi: true, caps: [.Process, .Fs] }]
 }
 EOF
 

@@ -15,8 +15,12 @@ Create a package with the same library revision as the [Hello example](examples/
 ```sh
 blood new example
 cd example
-blood pkg add github:ScriptedAlchemy/blood-lapis@d3d678d183ab6bb265f7136bd125589c5508e0f0 --name lapis --caps Process --allow-ffi
+blood pkg add github:ScriptedAlchemy/blood-lapis@68d0f86ec06324ebf8d4e87704d38bab8f91ccce --name lapis --caps Process --allow-ffi
 ```
+
+For the Process-only example, use `blood check example.main`. Blood 0.0.28's
+untargeted `blood check` also checks unused [monitor helpers](docs/api.md#external-monitor)
+and reports a missing `.Fs` grant. The example does not need that grant.
 
 Build for Linux ARM64 with `BLOOD_CPU=generic`. Blood's default ARM64 build enables instructions that can cause an illegal instruction on Lapis One. The target needs the matching shared libraries. Audio also needs the GStreamer PulseAudio plugins.
 
@@ -83,6 +87,23 @@ pub fn main() -> u8 {
 
 The app submits a frame only when the window manager requests one. It leaves focused input off and lets the system handle Back on releases that support it. See [screen and input](docs/api.md#screen-and-input) to build an interactive app.
 
+## Check an external monitor
+
+The display helpers need filesystem access to read the connector status.
+Set `caps: [.Process, .Fs]` on the application's `lapis` dependency and run
+`blood pkg lock`. This query does not open a window.
+
+```blood
+namespace example
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let connected = lapis.monitor_connected()?
+        std.sys.Stdio.eprintln("USB 1 monitor connected: $connected")
+    }
+}
+```
+
 ## Find an API
 
 | Task | Entry points |
@@ -105,6 +126,7 @@ The library covers interfaces Pamir offers to applications. The system handles f
 ## Verify a checkout
 
 ```sh
+blood pkg fetch
 blood test --engine native
 blood check
 blood lint
@@ -112,6 +134,12 @@ sh tools/check-examples.sh
 ```
 
 The tests use local fixtures, including a shell process on private pipes for GPIO. The script builds each program above as a separate consumer and emits ARM64 Linux LLVM IR. It needs no device.
+
+### Check the Window protocol model
+
+Run `blood test --engine native -k "window grant model"` for just the offline
+[grant lifecycle checks](docs/window-verification.md). They use the test-only
+Blood `verify` package and do not open a socket or call a device service.
 
 ### Run the Linux integration test
 

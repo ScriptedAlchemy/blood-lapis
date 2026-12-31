@@ -2,9 +2,9 @@ Package {
     name: "lapis"
     version: "0.1.0"
     toolchain: "0.0.28"
-    caps: [.Process]
     ffi: Ffi {
         symbols: ["sd_bus_*", "gst_*", "g_object_unref", "cairo_*", "socketpair", "strlen", "memcpy", "recv", "send", "close"]
         linux: Link { libs: ["systemd", "gstapp-1.0", "gstreamer-1.0", "cairo", "gobject-2.0"] }
     }
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }
