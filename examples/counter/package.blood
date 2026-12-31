@@ -1,0 +1,10 @@
+Package {
+    name: "example"
+    toolchain: "0.0.28"
+    entry: "example.main"
+    deps: [
+        Dep { name: "lapis", source: .Git { url: "https://github.com/ScriptedAlchemy/blood-lapis.git", rev: "0b30bae36f17605798f72fdd675c46894ea923cc" }, caps: [.Process], allow_ffi: true }
+        Dep { name: "lapis_ui", source: .Git { url: "https://github.com/ScriptedAlchemy/blood-lapis.git", rev: "d32845152a3477a05edbd085818671d4a7a129b1", path: "lapis-ui" }, caps: [.Process], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

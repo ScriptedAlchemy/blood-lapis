@@ -1,0 +1,57 @@
+/// A counter with two screens. The side button adds one, and a click on the sensor asks before it
+/// clears. Nothing here touches the device, so the tests run on any computer with Cairo.
+namespace example
+
+@derive(Copy, Eq)
+pub enum Msg { Add, Ask, Clear, Cancel }
+
+@derive(Copy)
+pub struct Counter { count: u64 = 0, asking: bool = false }
+
+/// What each control does now. The legend prints it and the host acts on it.
+pub fn Counter.controls(c: Counter) -> lapis_ui.Controls<Msg> {
+    if c.asking {
+        return lapis_ui.Controls<Msg> {
+            side: .Some(lapis_ui.Does<Msg> { word: "Clear", send: .Clear, rule: .Agree })
+            back: .Some(lapis_ui.Does<Msg> { word: "Cancel", send: .Cancel })
+        }
+    }
+    let controls = lapis_ui.Controls<Msg> { side: .Some(lapis_ui.Does<Msg> { word: "Add one", send: .Add, rule: .Again }) }
+    if c.count > 0 { controls.click = .Does(lapis_ui.Does<Msg> { word: "Clear", send: .Ask }) }
+    controls
+}
+
+impl lapis_ui.Screens<Msg> for Counter {
+    /// The question names the count, so another count is another question.
+    fn name(c: Counter) -> str { if c.asking { "clear ${c.count}" } else { "count" } }
+    fn draw(c: Counter, fonts: lapis_ui.Fonts, mut v: ui.View<Msg>) {
+        v.col("page", ui.Box { w: lapis_ui.px(400.0), h: lapis_ui.px(240.0) }) { mut v =>
+            v.col("body", ui.Box { h: lapis_ui.px(188.0), pad: ui.Insets.all(16.0), gap: 8.0, justify: .Center }) { mut v =>
+                if c.asking {
+                    lapis_ui.line(mut v, "title", "Clear ${c.count}?", .Fill, BIG)
+                    lapis_ui.line(mut v, "note", "The count goes back to 0.", .Fill, SMALL)
+                } else {
+                    lapis_ui.line(mut v, "title", "${c.count}", .Fill, BIG)
+                    lapis_ui.line(mut v, "note", "Press the side button to count.", .Fill, SMALL)
+                }
+            }
+            lapis_ui.legend(mut v, c.controls())
+        }
+    }
+    fn on(mut c: Counter, msg: Msg) {
+        match msg {
+            .Add => c.count += 1
+            .Ask => c.asking = true
+            .Clear => { c.count = 0; c.asking = false }
+            .Cancel => c.asking = false
+        }
+    }
+}
+
+const BIG: lapis_ui.Type = lapis_ui.Type { size: 48.0, h: 60.0, bold: true }
+const SMALL: lapis_ui.Type = lapis_ui.Type { size: 18.0, h: 24.0 }
+
+/// Every size and weight the screens use. The legend is 18 px bold.
+pub fn open_host() -> lapis_ui.Host<Msg> needs { lapis_ui.Ink } {
+    lapis_ui.Host.open<Msg>([BIG.font(), SMALL.font(), ui.Font.sized(18.0, ui.FACE_BOLD)])
+}
