@@ -1,6 +1,8 @@
-namespace lapis
+namespace lapis_display
 
-/// USB 1 DisplayPort hotplug state. UsbPd.altmode alone is inconclusive.
+pub struct Error { name: str, message: str = "" }
+
+/// USB 1 DisplayPort hotplug state. `lapis.UsbPd.altmode` alone is inconclusive.
 pub fn monitor_connected() -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     for entry in std.sys.Fs.list("/sys/class/drm")? {
         if entry.name.starts_with("card") && entry.name.ends_with("-DP-1") {
@@ -13,7 +15,7 @@ pub fn monitor_connected() -> bool needs { std.sys.Fs } fails { std.sys.IoError,
 
 fn kiosk_command(uri: str, environment: str) -> std.sys.Command fails { Error } {
     if !uri.starts_with("https://") && !uri.starts_with("http://") && !uri.starts_with("file:///") {
-        fail invalid("expected HTTP(S) or an absolute file URI")
+        fail Error { name: "InvalidArgument", message: "expected HTTP(S) or an absolute file URI" }
     }
     let cmd = std.sys.command("/usr/bin/env")
     let display = false

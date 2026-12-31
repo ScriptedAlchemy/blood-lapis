@@ -1,0 +1,8 @@
+/// A web page on a monitor connected to USB 1. It is a package of its own because it reads files, so
+/// that an app without a monitor does not have to grant file access.
+Package {
+    name: "lapis_display"
+    version: "0.1.0"
+    toolchain: "0.0.28"
+    caps: [.Fs, .Process]
+}

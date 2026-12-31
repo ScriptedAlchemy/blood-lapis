@@ -89,16 +89,20 @@ The app submits a frame only when the window manager requests one. It leaves foc
 
 ## Check an external monitor
 
-The display helpers need filesystem access to read the connector status.
-Set `caps: [.Process, .Fs]` on the application's `lapis` dependency and run
-`blood pkg lock`. This query does not open a window.
+The display helpers read the connector status from a file, so they are in their own package, `lapis_display`. Only an app that uses them grants file access. Add the package at the same revision as `lapis`.
+
+```sh
+blood pkg add github:ScriptedAlchemy/blood-lapis@REVISION --path lapis-display --name lapis_display --caps Fs,Process
+```
+
+This query does not open a window.
 
 ```blood
 namespace example
 
 pub fn main() fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.Host } {
-        let connected = lapis.monitor_connected()?
+        let connected = lapis_display.monitor_connected()?
         std.sys.Stdio.eprintln("USB 1 monitor connected: $connected")
     }
 }
@@ -115,7 +119,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
 | [Light the strip](docs/api.md#light-strip) | `bus.acquire_led()`, `set_pixels()`, `start_preset()`, `release_led()` |
 | [Record, play, or route audio](docs/api.md#audio) | `bus.audio()`, `open_mic()`, `lapis.Speaker` |
 | [Read or replace the NFC tag](docs/api.md#nfc-tag) | `bus.read_ndef()`, `write_ndef()`, `lapis.ndef_uri()` |
-| [Show a page on USB 1](docs/api.md#external-monitor) | `lapis.monitor_connected()`, `lapis.show_page()` |
+| [Show a page on USB 1](docs/api.md#external-monitor) | `lapis_display.monitor_connected()`, `lapis_display.show_page()` |
 | [Use KVM on USB 2](docs/api.md#kvm) | `bus.kvm()`, `capture_frame()`, `arm_hid_as()`, `disarm_hid()` |
 | [Work with GPIO or native buses](docs/gpio.md) | `bus.expansion()`, `lapis.discover()`, `read_pin()`, `pulse()`, `hold()`, `watch()`, `claim()` |
 
@@ -130,10 +134,12 @@ blood pkg fetch
 blood test --engine native
 blood check
 blood lint
+(cd lapis-display && blood check && blood test && blood lint)
 sh tools/check-examples.sh
+sh tools/check-consumer.sh
 ```
 
-The tests use local fixtures, including a shell process on private pipes for GPIO. The script builds each program above as a separate consumer and emits ARM64 Linux LLVM IR. It needs no device.
+The tests use local fixtures, including a shell process on private pipes for GPIO. `check-examples.sh` builds each program above as a separate consumer and emits ARM64 Linux LLVM IR. It needs no device. The last script fetches your latest commit into two new applications. One grants the library only `.Process`. The other also uses the monitor helpers.
 
 ### Check the Window protocol model
 

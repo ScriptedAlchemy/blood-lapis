@@ -1,6 +1,6 @@
 # Lapis One API reference
 
-All names are in the `lapis` namespace. Run `blood map --sig 'lapis.*'` in a checkout for the Blood signatures. Pamir documents the [hardware interfaces](https://docs.pamir.ai/hardware/dbus) and the access rules for each release.
+All names are in the `lapis` namespace unless a section names another package. Run `blood map --sig 'lapis.*'` in a checkout for the Blood signatures. Pamir documents the [hardware interfaces](https://docs.pamir.ai/hardware/dbus) and the access rules for each release.
 
 ## Connection and errors
 
@@ -127,9 +127,11 @@ Save the old bytes before replacing them. `bus.write_ndef(message)` accepts up t
 
 ## External monitor
 
-[`lapis.monitor_connected()`](https://docs.pamir.ai/hardware/display) reads the USB 1 DisplayPort connector status with `std.sys.Fs`. When the user requests fullscreen output, `lapis.show_page(uri)` opens Chromium through the system Wayland compositor. Pass an HTTP, HTTPS, or absolute `file:///` URI. The function also needs `std.sys.Process`.
+These helpers are in the `lapis_display` package, in the [`lapis-display`](../lapis-display/) folder. An app that uses them adds that package with `caps: [.Fs, .Process]`. The `lapis` package does not read files, so an app without the helpers needs no `.Fs` grant.
 
-Blood 0.0.28 treats every capability listed in a fetched library's manifest as mandatory. This library leaves that list unset so the consuming application controls the grant. For these display helpers, set `caps: [.Process, .Fs]` on the `lapis` dependency and run `blood pkg lock`. Apps using only the window, bus or GPIO APIs can build without `.Fs`. For those apps use `blood check your_namespace.main`: the untargeted check in 0.0.28 includes unused display functions and reports their missing filesystem grant.
+[`lapis_display.monitor_connected()`](https://docs.pamir.ai/hardware/display) reads the USB 1 DisplayPort connector status with `std.sys.Fs`. When the user requests fullscreen output, `lapis_display.show_page(uri)` opens Chromium through the system Wayland compositor. Pass an HTTP, HTTPS, or absolute `file:///` URI. The function also needs `std.sys.Process`. It fails with `lapis_display.Error`, whose `name` is `InvalidArgument`, `NoWaylandDisplay`, or `MonitorDisconnected`.
+
+Up to revision `4de4e5d` the helpers were `lapis.monitor_connected()` and `lapis.show_page()`, and `show_page` failed with `lapis.Error`. To move to this version, add the package, replace the `lapis.` prefix, and remove `.Fs` from the `lapis` dependency.
 
 The new page covers the previous fullscreen window. The user cannot dismiss it from the device. Keep the returned `std.sys.IoChild` and call `child.abort()` when done, or `child.wait()` if the page closes itself. A disconnected monitor fails immediately.
 
