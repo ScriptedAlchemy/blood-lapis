@@ -20,7 +20,8 @@ priv struct GrantState {
 @derive(Copy, Eq, Show)
 priv enum GrantAction {
     Show, Hide, ReplayVisibility, Request(u64), Submit(bool), Blocked, Interrupted, ShortWrite, SendError,
-    Present(u64), Drop(u64), Input(u64), StaleRequest, StaleInput, LatePresent,
+    Present(u64), Drop(u64), Input(u64), CanceledUp(u64), Back, StaleBack,
+    StaleRequest, StaleInput, LatePresent,
     LateDrop, WrongToken, WrongEpoch, ForeignWindow, ForeignGeneration, Malformed, Close
 }
 
@@ -47,6 +48,7 @@ impl verify.Model<GrantState, GrantAction> for GrantModel {
         if s.epoch >= 2 {
             out.push(.StaleRequest)
             out.push(.StaleInput)
+            out.push(.StaleBack)
             out.push(.LatePresent)
             out.push(.LateDrop)
         }
@@ -58,6 +60,9 @@ impl verify.Model<GrantState, GrantAction> for GrantModel {
         out.push(.Request(2))
         out.push(.Input(1))
         out.push(.Input(3))
+        out.push(.CanceledUp(1))
+        out.push(.CanceledUp(3))
+        out.push(.Back)
         for n: u64 in 1..=2 {
             out.push(.Present(n))
             out.push(.Drop(n))
@@ -82,6 +87,7 @@ impl verify.Model<GrantState, GrantAction> for GrantModel {
         let next = match a {
             .Show | .Hide => GrantState { epoch: s.epoch + 1, frame: s.frame },
             .ReplayVisibility | .ForeignWindow | .ForeignGeneration | .Malformed | .Close | .ShortWrite | .SendError => end,
+            .Back | .StaleBack => s,
             .StaleRequest | .StaleInput | .LatePresent | .LateDrop | .WrongToken | .WrongEpoch | .Blocked | .Interrupted => s,
             .Submit(takes) => if s.phase == .Credit {
                 GrantState { phase: .Awaiting, frame: s.frame + 1, sent_input: takes, ..s }
@@ -89,7 +95,7 @@ impl verify.Model<GrantState, GrantAction> for GrantModel {
             .Request(n) => if !active { s } else if s.phase == .Idle && n > s.request {
                 GrantState { phase: .Credit, request: n, ..s }
             } else { end },
-            .Input(n) => if !active { s } else if n > s.input {
+            .Input(n) | .CanceledUp(n) => if !active { s } else if n > s.input {
                 GrantState { input: n, ..s }
             } else { end },
             .Present(n) => if !active { s } else if s.phase == .Awaiting && n == s.frame {
@@ -129,7 +135,7 @@ priv fn wire_token(epoch: u32) -> u64 { if epoch == 3 { 0x100000025 } else { 19 
 priv fn stimulus(a: GrantAction, epoch: u32) -> Vec<u8> {
     let active: u32 = if epoch == 0 { 1 } else { epoch }
     let token = wire_token(active)
-    match a {
+    let packet = match a {
         .Show => control(2,0x101,epoch+1,0,wire_token(epoch+1)),
         .Hide => control(2,0x200,epoch+1,0,0),
         .ReplayVisibility => control(2,0x101,epoch,0,token),
@@ -137,6 +143,9 @@ priv fn stimulus(a: GrantAction, epoch: u32) -> Vec<u8> {
         .Present(n) => control(4,0,active,n,token),
         .Drop(n) => control(5,1,active,n,token),
         .Input(n) => control(8,1,active,n,token),
+        .CanceledUp(n) => control(8,0x102,active,n,token),
+        .Back => control(7,0,active,0,token),
+        .StaleBack => control(7,0,1,0,19),
         .StaleRequest => control(3,0,1,1,19),
         .StaleInput => control(8,1,1,1,19),
         .LatePresent => control(4,0,1,1,19),
@@ -152,6 +161,13 @@ priv fn stimulus(a: GrantAction, epoch: u32) -> Vec<u8> {
         .Close => control(6,6,0,0,0),
         .Submit(_) | .Blocked | .Interrupted | .ShortWrite | .SendError => []
     }
+    // A nonzero high word distinguishes a full monotonic timestamp from
+    // a truncated one. Ignored packets must not forward it to the caller.
+    if a is .Input(_) | .CanceledUp(_) | .Back | .StaleBack | .StaleInput | .Present(_) | .LatePresent {
+        packet[40] = 17
+        packet[44] = 1
+    }
+    packet
 }
 
 priv fn drive_write(mut w: Window, pixels: [u8], a: GrantAction) -> bool {
@@ -194,11 +210,13 @@ impl verify.Sut<GrantState, GrantAction> for WindowDriver {
         }
         if sut.retain_credit_mutant && pending && a == .Hide { sut.w.requested = true }
         if closed || (sut.w.closed && a != .Close) { fail verify.Refused {} }
-        let ignored = (a is .WrongToken | .WrongEpoch | .StaleRequest | .StaleInput | .LatePresent | .LateDrop) ||
-            (!visible_epoch(epoch) && (a is .Request(_) | .Input(_) | .Present(_) | .Drop(_)))
+        let ignored = (a is .WrongToken | .WrongEpoch | .StaleRequest | .StaleInput | .StaleBack | .LatePresent | .LateDrop) ||
+            (!visible_epoch(epoch) && (a is .Request(_) | .Input(_) | .CanceledUp(_) | .Back | .Present(_) | .Drop(_)))
         let kind: u16 = if ignored { 0 } else { std.bytes.load_u16_le(bytes,6) }
         if e.kind != kind || e.flags != (if ignored { 0 } else { std.bytes.load_u16_le(bytes,10) }) ||
             e.sequence != (if ignored { 0 } else { std.bytes.load_u64_le(bytes,24) }) ||
+            e.stamp != (if ignored { 0 } else { std.bytes.load_u64_le(bytes,40) }) ||
+            e.canceled() != (!ignored && (a is .CanceledUp(_))) ||
             e.gap != (kind == INPUT && e.sequence != serial + 1) { fail verify.Refused {} }
     }
 
@@ -224,13 +242,14 @@ test "window grant model: exhaustive safety and Window conformance" {
     proof.assert_proved()
     let assert .Proved { stats: .Graph { states, edges, depth, .. } } = proof
     assert states == graph.states_len() && edges == graph.generated_edges()
-    assert states == 250 && edges == 5259 && depth == 10
+    assert states == 250 && edges == 6156 && depth == 10
 
     // Audit transitions as well as states. Require actual reachable edges,
     // not just a nonempty alphabet.
     let reach = verify.ReachTracker.new()
     for site in ["retry", "present input", "drop keeps display", "hide pending", "hide in flight",
-        "hide displayed", "late receipt", "serial restart", "second grant frame", "terminal"] {
+        "hide displayed", "late receipt", "serial restart", "second grant frame", "terminal",
+        "canceled gap", "back while awaiting", "back after regrant"] {
         reach.expect(.Reachable, site)
     }
     let actions: Vec<GrantAction> = []
@@ -248,6 +267,9 @@ test "window grant model: exhaustive safety and Window conformance" {
             }
             if t.shown_input && !s.shown_input { assert a == .Present(s.frame) && s.sent_input }
             if s.phase == .Ended { assert t == s }
+            if a == .CanceledUp(3) && s.input == 1 && t.input == 3 { reach.reachable("canceled gap") }
+            if a == .Back && s.phase == .Awaiting && t == s { reach.reachable("back while awaiting") }
+            if a == .StaleBack && s.epoch == 3 && t == s { reach.reachable("back after regrant") }
             if a == .Blocked && t.phase == .Credit { reach.reachable("retry") }
             if !s.shown_input && t.shown_input { reach.reachable("present input") }
             if a == .Drop(2) && s.phase == .Awaiting && s.frame == 2 && !s.sent_input && t.shown_input {

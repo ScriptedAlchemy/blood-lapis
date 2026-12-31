@@ -105,6 +105,7 @@ The library covers interfaces Pamir offers to applications. The system handles f
 ## Verify a checkout
 
 ```sh
+blood pkg fetch
 blood test --engine native
 blood check
 blood lint

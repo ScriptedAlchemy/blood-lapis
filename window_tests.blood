@@ -75,6 +75,28 @@ test "malformed packets cannot grant a frame or cancel a button down" {
     assert (try w.decode(control(INPUT,SELECT_DOWN | CANCELED,1,1,1))).is_err() && w.closed
 }
 
+// LPFW v1 enumerates ten codes. Only Select-up and sensor-up can be
+// canceled. Check the wire values directly, not Event.valid or its masks.
+test "every input flag word decodes to the specified event or closes the window" {
+    let bytes = control(8,0,3,1,19)
+    let accepted: u64 = 0
+    for flags: u64 in 0..65536 {
+        bytes[10] = (flags % 256).to_u8()
+        bytes[11] = (flags / 256).to_u8()
+        let w = Window { fd:-1, path:"", grant:Grant { window:1, generation:2, visibility:3, token:19 } }
+        let valid = (flags >= 1 && flags <= 10) || flags == 258 || flags == 260
+        let result = try w.decode(bytes)
+        if result is .Ok(e) {
+            assert valid && !w.closed && w.input_serial == 1
+            assert e.kind == INPUT && e.code().to_u64() == flags % 256 && e.canceled() == (flags > 255)
+            accepted += 1
+        } else {
+            assert !valid && w.closed && w.grant.token == 0 && w.input_serial == 0
+        }
+    }
+    assert accepted == 12
+}
+
 test "window titles are printable ASCII of at most thirty bytes" {
     assert valid_title("123456789012345678901234567890")
     assert !valid_title("1234567890123456789012345678901")

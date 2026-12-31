@@ -29,7 +29,7 @@ to `complete_submission`, the same private transition used by `submit_with`.
 No test code simulates the successful write by setting Window fields.
 
 Both exploration and conformance must return `Proved`. The pinned graph has
-**250 states and 5,259 edges**, maximum shortest path 10. There is no search
+**250 states and 6,156 edges**, maximum shortest path 10. There is no search
 depth cutoff. Within this graph:
 
 - One successful write consumes a request and advances the frame sequence.
@@ -41,12 +41,22 @@ depth cutoff. Within this graph:
   serials, but preserves the client frame sequence. Stale traffic cannot
   grant, acknowledge or deliver input. A wrong window ID or generation after
   binding is fatal, unlike a stale visibility generation or token.
+- Back does not consume a frame request or input serial. A canceled Select
+  release advances the input serial like any other input, including across a
+  gap. Matching input, Back and presentation packets preserve a timestamp
+  above 32 bits. Ignored packets must return empty event fields.
 
 `ReachTracker` requires witnesses including revocation with pending, in-flight
 and displayed frames, retry, a drop preserving input, a late receipt after
 regrant, serial restart and frame continuity. A separate negative control
 intentionally restores a pending credit on hide. Conformance must return
 state drift with the witness **show → request → hide**.
+
+Separately, [the decoder test](../window_tests.blood) enumerates all 65,536
+input flag words for an otherwise valid first input. Exactly twelve are
+accepted: codes 1–10 and canceled releases 258 and 260. All others must
+close the window and clear the grant. This is a finite enumeration, not an
+additional 65,536 states in the lifecycle model.
 
 ## Scope and assumptions
 
@@ -59,6 +69,6 @@ independently of focus to check grant and serial handling, not authorization
 of user actions. The model assumes a single owner and no external mutation.
 
 This is not an unbounded proof or a test of every packet, visibility order,
-serial overflow, capability combination, pixel payload, cancellation or
-Back event. It does not exercise the syscall wrappers, EOF, polling, daemon,
-compositor, D-Bus focus/LED decisions, timing or eventual presentation.
+serial overflow, capability combination, pixel payload or input history.
+It does not exercise the syscall wrappers, EOF, polling, daemon, compositor,
+D-Bus focus/LED decisions, timing or eventual presentation.
