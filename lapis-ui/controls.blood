@@ -1,0 +1,102 @@
+/// What each control on the device does now. A screen declares it once, with `controls`: the row at
+/// the bottom prints it and `Host.press` acts on it, so a label cannot promise something else.
+namespace lapis_ui
+
+/// When a press of the side button or the sensor counts. All but `Stop` need the control to go down
+/// and come up while the screen that names it is the one people see.
+@derive(Copy, Eq, Show)
+pub enum Rule {
+    /// The screen it opens ignores presses for `SETTLE_NS`, so a double click goes no further.
+    Tap
+    /// People press it again quickly, as when turning pages.
+    Again
+    /// Goes down at least `SETTLE_NS` after its screen appeared. For agreeing to something.
+    Agree
+    /// Coming up is enough, whatever is on the screen. For stopping, never for starting.
+    Stop
+}
+
+pub struct Does<Msg> { word: str, send: Msg, rule: Rule = .Tap }
+
+/// `Agree` and `Stop` are for the side button; on a click they count as `Tap`.
+pub enum Click<Msg> {
+    Nothing
+    Does(Does<Msg>)
+    /// The screen is a list: up and down move between its buttons, and a click presses the one in
+    /// focus.
+    Choose(str)
+}
+
+/// `back: .None` leaves the app, which is Lapis's to do.
+pub struct Controls<Msg> {
+    side: Option<Does<Msg>> = .None
+    back: Option<Does<Msg>> = .None
+    click: Click<Msg> = .Nothing
+    up: Option<Msg> = .None
+    down: Option<Msg> = .None
+    left: Option<Msg> = .None
+    right: Option<Msg> = .None
+}
+
+// The keys these controls become. A key is one event with no release and no age, so the side
+// button has one for each rule, and `Host.press` sends the one whose rule the press met.
+pub const SIDE: ui.KeyIn = ui.KeyIn.F { n: 1 }
+pub const SIDE_AGREE: ui.KeyIn = ui.KeyIn.F { n: 2 }
+pub const SIDE_STOP: ui.KeyIn = ui.KeyIn.F { n: 3 }
+pub const CLICK: ui.KeyIn = ui.KeyIn.Enter
+pub const CLICK_AGAIN: ui.KeyIn = ui.KeyIn.F { n: 4 }
+pub const BACK: ui.KeyIn = ui.KeyIn.Escape
+
+/// Whether a swipe up or down changes something, which is what `swipes` pictures.
+pub fn Controls.scrolls<Msg>(c: Controls<Msg>) -> bool { c.up.is_some() || c.click is .Choose(_) }
+
+fn bind<Msg: std.Clone>(mut v: ui.View<Msg>, c: Controls<Msg>) {
+    let none = ui.Mods {}
+    if c.side is .Some(d) {
+        let key = match d.rule { .Agree => SIDE_AGREE, .Stop => SIDE_STOP, .Tap | .Again => SIDE }
+        v.key(key, none, d.send.clone())
+    }
+    if c.back is .Some(d) { v.key(BACK, none, d.send.clone()) }
+    if c.click is .Does(d) { v.key(if d.rule == .Again { CLICK_AGAIN } else { CLICK }, none, d.send.clone()) }
+    if c.up is .Some(m) { v.key(.Up, none, m.clone()) }
+    if c.down is .Some(m) { v.key(.Down, none, m.clone()) }
+    if c.left is .Some(m) { v.key(.Left, none, m.clone()) }
+    if c.right is .Some(m) { v.key(.Right, none, m.clone()) }
+}
+
+/// Binds the controls and draws the row that says what they do: side buttons at the left and the
+/// sensor at the right, as they sit on the device. 27 px high.
+pub fn legend<Msg: std.Clone>(mut v: ui.View<Msg>, c: Controls<Msg>) {
+    let side: str = if c.side is .Some(d) { d.word.clone() } else { "" }
+    let back: str = if c.back is .Some(d) { d.word.clone() } else { "Leave" }
+    let click: str = match c.click { .Nothing => "", .Does(d) => d.word.clone(), .Choose(word) => word.clone() }
+    let low = ui.Insets { bottom: 1.0 }
+    v.row("legend", ui.Box { h: px(27.0), gap: 16.0, align: .End, pad: ui.Insets { left: 13.0, right: 12.0, bottom: 3.0 } }) { mut v =>
+        bind(mut v, c)
+        fill(mut v, 8.0, 0.0, 384.0, 2.0, ink())
+        v.row("side", ui.Box { w: .Hug, min_w: 121.0, gap: 6.0, align: .End, pad: low }) { mut v =>
+            if !side.is_empty() {
+                let edge = v.style(ui.Style { border_w: 2.0, border: .Some(ink()) })
+                v.rect("square", ui.Box { w: px(15.0), h: px(15.0), style: edge })
+                if side == back { cross(mut v) }
+                line(mut v, "does", side, .Hug, Type.standing(18.0, 2.0, true))
+            }
+        }
+        if side != back {
+            v.row("back", ui.Box { w: .Hug, gap: 6.0, align: .End, pad: low }) { mut v =>
+                cross(mut v)
+                line(mut v, "does", back, .Hug, Type.standing(18.0, 2.0, true))
+            }
+        }
+        v.space()
+        if !click.is_empty() {
+            v.row("click", ui.Box { w: .Hug, gap: 6.0, align: .End }) { mut v =>
+                line(mut v, "does", click, .Hug, Type.standing(18.0, 3.0, true))
+                picture(mut v, "sensor", 17.0, 17.0) { mut v =>
+                    ring(mut v, 0.0, 0.0, 17.0, 2.0, ink())
+                    disc(mut v, 5.0, 5.0, 7.0, ink())
+                }
+            }
+        }
+    }
+}

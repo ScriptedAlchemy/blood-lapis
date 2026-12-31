@@ -1,0 +1,220 @@
+/// Draws one encoded `pkg/ui` frame with Cairo: quads, triangles, strokes and text runs, in the
+/// order every other host draws them, in the two tones of `tones.blood`.
+namespace lapis_ui
+
+/// A frame as `ui.Scene` hands it over, kept until Cairo can be called.
+struct Sheet {
+    fb: ui.engine.FrameBuffers
+    text: Vec<u8> = []
+}
+
+impl ui.engine.Backend for Sheet {
+    fn present(mut sh: Sheet, decl: ui.engine.Decl, shown: ui.engine.Shown, out: ui.engine.Projected, kind: ui.engine.FrameKind) {
+        ui.engine.encode_gpu(decl, shown, THEME, mut sh.fb)
+        sh.text = if sh.fb.text.is_empty() { decl.bytes.clone() } else { sh.fb.text.clone() }
+    }
+    fn projects_paint() -> bool { false }
+    fn fullscreen(mut sh: Sheet) {}
+    fn access(mut sh: Sheet, a: ui.engine.Access) {}
+}
+
+/// Parts of the frame that have no form on this screen: images, icons, glass, glows and strokes
+/// drawn part way. A screen that uses one should fail its test, not lose it quietly. Shadows are left
+/// out and not counted, because no screen depends on one to be read.
+fn Sheet.undrawn(s: Sheet) -> u64 {
+    let n = s.fb.images.len() + s.fb.icons.len() + s.fb.glyphs.len()
+    for q in s.fb.quads { if q.kind != ui.engine.QUAD_RECT { n += 1 } }
+    for l in s.fb.strokes {
+        let a = std.simd.f16x4.to_array(l.arc)
+        if a[0].to_f32() > 0.001 || a[1].to_f32() < 0.999 { n += 1 }
+    }
+    n
+}
+
+fn whole(v: f32) -> f64 { std.f32.round(v).to_f64() }
+
+fn set_tone(ctx: u64, t: Tone) needs { Ink } { Ink.source(ctx, 0.0, 0.0, 0.0, if t == .Paper { 1.0 } else { 0.0 }) }
+
+@derive(Copy)
+struct Round { x: f64, y: f64, w: f64, h: f64, r: u64 }
+
+fn Round.disc(b: Round) -> bool { b.w == b.h && b.w == (2 * b.r + 1).to_f64() }
+
+/// The row of `b` at `y`: where it starts and ends, or nothing.
+fn Round.span(b: Round, y: f64) -> Option<(f64, f64)> {
+    let i = y - b.y
+    if i < 0.0 || i >= b.h { return .None }
+    let cut = inset(b.r, std.num.min<f64>(i, b.h - 1.0 - i).to_u64(), b.disc()).to_f64()
+    if b.w <= 2.0 * cut { return .None }
+    .Some((b.x + cut, b.x + b.w - cut))
+}
+
+/// Adds `b`, less `hole`, to the path one row at a time, so every edge falls on a whole pixel.
+fn trace(ctx: u64, b: Round, hole: Option<Round>) needs { Ink } {
+    if b.r == 0 && hole.is_none() { Ink.rect(ctx, b.x, b.y, b.w, b.h); return }
+    let y = b.y
+    while y < b.y + b.h {
+        if b.span(y) is .Some(s) {
+            let gap: Option<(f64, f64)> = if hole is .Some(h) { h.span(y) } else { .None }
+            if gap is .Some(g) {
+                Ink.rect(ctx, s.0, y, g.0 - s.0, 1.0)
+                Ink.rect(ctx, g.1, y, s.1 - g.1, 1.0)
+            } else { Ink.rect(ctx, s.0, y, s.1 - s.0, 1.0) }
+        }
+        y += 1.0
+    }
+}
+
+fn border(ctx: u64, b: Round, edge: f64) needs { Ink } {
+    let deep = edge.to_u64()
+    // A hole with square corners would leave the frame thinner there than along its sides.
+    let r = if b.r > deep { b.r - deep } else if b.r > 0 { 1u64 } else { 0u64 }
+    let hole = Round { x: b.x + edge, y: b.y + edge, w: b.w - 2.0 * edge, h: b.h - 2.0 * edge, r }
+    trace(ctx, b, if hole.w > 0.0 && hole.h > 0.0 { .Some(hole) } else { .None })
+}
+
+fn clip_to(ctx: u64, r: simd<f32, 4>) needs { Ink } {
+    let c = std.simd.f32x4.to_array(r)
+    if c[0] == 0.0 && c[1] == 0.0 && c[2] == 0.0 && c[3] == 0.0 { return }
+    Ink.rect(ctx, c[0].to_f64(), c[1].to_f64(), std.num.max<f32>(c[2], 0.0).to_f64(), std.num.max<f32>(c[3], 0.0).to_f64())
+    Ink.clip(ctx)
+}
+
+fn clip_slot(ctx: u64, fb: ui.engine.FrameBuffers, slot: u32) needs { Ink } {
+    if slot.to_u64() < fb.clips.len() { clip_to(ctx, fb.clips[slot.to_u64()].rect) }
+}
+
+fn paint_quad(ctx: u64, fb: ui.engine.FrameBuffers, q: ui.engine.QuadInst) needs { Ink } {
+    let r = std.simd.f32x4.to_array(q.rect)
+    let (x, y) = (whole(r[0]), whole(r[1]))
+    let (w, h) = (whole(r[0] + r[2]) - x, whole(r[1] + r[3]) - y)
+    if w <= 0.0 || h <= 0.0 { return }
+    let most = (std.num.min<f64>(w, h) / 2.0).to_u64()
+    let box = Round { x, y, w, h, r: std.num.min(whole(std.simd.f16x4.to_array(q.radii)[0].to_f32()).to_u64(), most) }
+    let line = line_tone(q.second_ink)
+    let edge = if line == .Nothing { 0.0 } else { whole(std.simd.f16x4.to_array(q.border)[0].to_f32()) }
+    Ink.save(ctx)
+    defer Ink.restore(ctx)
+    if q.flags & ui.engine.QUAD_CLIP_INDEX != 0 { clip_slot(ctx, fb, q.flags >> 16) } else { clip_to(ctx, q.clip) }
+    match fill_tone(q.fill, w, h) {
+        .Nothing => {}
+        .Edge => {
+            set_tone(ctx, .Paper)
+            trace(ctx, box, .None)
+            Ink.fill(ctx)
+            if edge == 0.0 { set_tone(ctx, .Ink); border(ctx, box, 1.0); Ink.fill(ctx) }
+        }
+        tone => { set_tone(ctx, tone); trace(ctx, box, .None); Ink.fill(ctx) }
+    }
+    if edge > 0.0 { set_tone(ctx, line); border(ctx, box, edge); Ink.fill(ctx) }
+}
+
+fn paint_tri(ctx: u64, fb: ui.engine.FrameBuffers, t: ui.engine.TriInst) needs { Ink } {
+    let tone = fill_tone(t.ink_a, 100.0, 100.0)
+    if tone == .Nothing { return }
+    let (a, b, c) = (std.simd.f32x2.to_array(t.a), std.simd.f32x2.to_array(t.b), std.simd.f32x2.to_array(t.c))
+    Ink.save(ctx)
+    defer Ink.restore(ctx)
+    clip_slot(ctx, fb, std.simd.u32x4.to_array(t.meta)[0])
+    set_tone(ctx, tone)
+    Ink.at(ctx, a[0].to_f64(), a[1].to_f64())
+    Ink.to(ctx, b[0].to_f64(), b[1].to_f64())
+    Ink.to(ctx, c[0].to_f64(), c[1].to_f64())
+    Ink.join(ctx)
+    Ink.fill(ctx)
+}
+
+fn paint_stroke(ctx: u64, fb: ui.engine.FrameBuffers, s: ui.engine.StrokeInst) needs { Ink } {
+    let tone = line_tone(s.ink)
+    if tone == .Nothing { return }
+    let (c, e, m) = (std.simd.f32x4.to_array(s.ctrl), std.simd.f32x4.to_array(s.end_w), std.simd.u32x4.to_array(s.meta))
+    Ink.save(ctx)
+    defer Ink.restore(ctx)
+    clip_slot(ctx, fb, m[0])
+    set_tone(ctx, tone)
+    Ink.width(ctx, 2.0 * e[2].to_f64())
+    let period = std.simd.f16x4.to_array(s.arc)[3].to_f32().to_f64()
+    if period > 0.0 {
+        let on = period * (m[1] & 0xFF).to_f64() / 255.0
+        // Half a dash is the common case and must land on whole pixels.
+        let dash = if std.f64.abs(on - period / 2.0) < 0.05 { period / 2.0 } else { on }
+        Ink.dash(ctx, [dash, period - dash], 2, 0.0)
+    }
+    let (x, y, u, w) = (c[0].to_f64(), c[1].to_f64(), c[2].to_f64(), c[3].to_f64())
+    if m[3] == ui.engine.STROKE_ARC {
+        Ink.part(ctx)
+        Ink.arc(ctx, x, y, e[0].to_f64(), std.num.min<f64>(u, w), std.num.max<f64>(u, w))
+    } else {
+        let (px, py) = (e[0].to_f64(), e[1].to_f64())
+        Ink.at(ctx, x, y)
+        if m[3] == ui.engine.STROKE_LINE { Ink.to(ctx, px, py) }
+        else { Ink.curve(ctx, (x + 2.0 * u) / 3.0, (y + 2.0 * w) / 3.0, (px + 2.0 * u) / 3.0, (py + 2.0 * w) / 3.0, px, py) }
+    }
+    Ink.stroke(ctx)
+}
+
+/// Slot and band of a run: packed into the clip lanes when it is banded.
+fn run_lanes(r: ui.engine.TextRun) -> (u32, u32) {
+    if r.align & ui.engine.RUN_CLIP_INDEX == 0 { return (ui.engine.NO_CLIP, 0) }
+    let c = std.simd.f32x4.to_array(r.clip)
+    (c[0].to_bits(), if r.align & ui.engine.RUN_BANDED != 0 { c[1].to_bits() & 0xFF } else { 0 })
+}
+
+fn paint_run(ctx: u64, fonts: Fonts, s: Sheet, r: ui.engine.TextRun) needs { Ink } {
+    let (from, to) = (r.byte_off.to_u64(), r.byte_off.to_u64() + r.byte_len.to_u64())
+    if to > s.text.len() || from == to || r.rgba[3] < 6 { return }
+    let text = s.text.view_of()[from..to]
+    let box = std.simd.f32x4.to_array(r.rect)
+    let shift = std.simd.f32x2.to_array(r.shift)
+    let font = ui.Font.sized(r.size_pt(), r.face)
+    let k = fonts.index(font, is_wide(text))
+    let (up, down) = (fonts.faces[k].ascent, fonts.faces[k].descent)
+    let white = r.rgba[0] > 249 && r.rgba[1] > 249 && r.rgba[2] > 249
+    Ink.save(ctx)
+    defer Ink.restore(ctx)
+    if r.align & ui.engine.RUN_CLIP_INDEX != 0 { clip_slot(ctx, s.fb, run_lanes(r).0) } else { clip_to(ctx, r.clip) }
+    set_tone(ctx, if white { .Paper } else { .Ink })
+    fonts.select(ctx, k)
+    let wrapped = ui.engine.text_run_is_wrapped(r.align, r.size_pt(), box[3])
+    let y = if wrapped { box[1] + up } else { box[1] + (box[3] + up - down) * 0.5 }
+    let at: u64 = 0
+    while at < text.len() {
+        let l = if wrapped { fonts.line_at(text, at, box[2] + 0.5, font) } else { Line { end: text.len(), next: text.len(), w: fonts.width(text, font) } }
+        let room = box[2] - l.w
+        let x = box[0] + (if r.align & 3 == 1 { std.f32.floor(room * 0.5) } else if r.align & 3 == 2 { room } else { 0.0 })
+        provide { std.mem.Arena } {
+            let line = std.text.from_utf8_slice(text[at..l.end]) catch { std.Malformed { .. } => return }
+            let str = std.ffi.CStr.from_str(line) catch { std.Malformed { .. } => return }
+            Ink.at(ctx, (x + shift[0]).to_f64(), whole(y + shift[1]))
+            Ink.text(ctx, str)
+        }
+        at = l.next
+        y += up + down
+    }
+}
+
+fn in_layer(flags: u32, overlay: bool, band: u32) -> bool {
+    (flags & ui.engine.QUAD_OVERLAY != 0) == overlay && (flags & ui.engine.QUAD_DRAW_BAND_MASK) >> 8 == band
+}
+
+fn Sheet.paint(s: Sheet, c: Canvas, fonts: Fonts) needs { Ink } {
+    let ctx = c.ctx
+    set_tone(ctx, .Paper)
+    Ink.rect(ctx, 0.0, 0.0, 400.0, 240.0)
+    Ink.fill(ctx)
+    let top: u32 = 0
+    for q in s.fb.quads { top = std.num.max<u32>(top, (q.flags & ui.engine.QUAD_DRAW_BAND_MASK) >> 8) }
+    for t in s.fb.tris { top = std.num.max<u32>(top, (std.simd.u32x4.to_array(t.meta)[1] & ui.engine.TRI_BAND_MASK) >> 8) }
+    for l in s.fb.strokes { top = std.num.max<u32>(top, (std.simd.u32x4.to_array(l.meta)[2] & ui.engine.STROKE_BAND_MASK) >> 8) }
+    for r in s.fb.runs { top = std.num.max<u32>(top, run_lanes(r).1) }
+    for overlay in [false, true] {
+        for band: u32 in 0..top + 1 {
+            for q in s.fb.quads { if in_layer(q.flags, overlay, band) { paint_quad(ctx, s.fb, q) } }
+            for t in s.fb.tris { if in_layer(std.simd.u32x4.to_array(t.meta)[1], overlay, band) { paint_tri(ctx, s.fb, t) } }
+            for l in s.fb.strokes { if in_layer(std.simd.u32x4.to_array(l.meta)[2], overlay, band) { paint_stroke(ctx, s.fb, l) } }
+            for r in s.fb.runs {
+                if (r.align & ui.engine.RUN_OVERLAY != 0) == overlay && run_lanes(r).1 == band { paint_run(ctx, fonts, s, r) }
+            }
+        }
+    }
+}

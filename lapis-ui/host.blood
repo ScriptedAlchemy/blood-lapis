@@ -1,0 +1,136 @@
+/// Runs `pkg/ui` screens on the Lapis One. `Host.frame` draws one, and `Host.event` takes everything a
+/// `lapis.Window` reports: that the frame reached the glass, and what the side button, Back and the
+/// round sensor did, which become the screen's messages.
+///
+/// A press counts only while the screen that gives it its meaning is the one people see. The host
+/// knows that from the name each screen gives itself, so a press never carries over to another one.
+namespace lapis_ui
+
+pub trait Screens<Msg> {
+    /// Everything the meaning of a control depends on. Two screens with one name are one screen: a
+    /// press that went down on the first may come up on the second.
+    fn name(s: Self) -> str
+    /// Draws a 400x240 screen, with `legend` once. `fonts` tells how wide its words will be.
+    fn draw(s: Self, fonts: Fonts, mut v: ui.View<Msg>)
+    /// What a control does.
+    fn on(mut s: Self, msg: Msg) from {}
+}
+
+pub struct Host<Msg> {
+    fonts: Fonts
+    scene: ui.Scene<Msg>
+    sheet: Sheet
+    canvas: Canvas
+    drawn: str = ""
+    presses: Presses = Presses {}
+}
+
+/// `sizes` is every text size and weight the screens use, in pixels.
+pub fn Host.open<Msg>(sizes: [ui.Font]) -> Host<Msg> needs { Ink } {
+    let scene = ui.Scene.open<Msg>(256, 400.0, 240.0)
+    // Springs and fades settle within the frame that starts them.
+    scene.prefer(.Instant)
+    scene.set_pixel_scale(1.0)
+    Host<Msg> { fonts: Fonts.open(sizes), scene: move scene, sheet: Sheet { fb: ui.engine.FrameBuffers.new() }, canvas: Canvas.open() }
+}
+
+pub fn Host.close<Msg>(h: Host<Msg>) needs { Ink } { h.canvas.close() }
+
+/// Measures the letters of a text before it is laid out, for a screen that breaks it into pages.
+pub fn Host.learn<Msg>(mut h: Host<Msg>, text: str) needs { Ink } { let _ = h.fonts.learn(h.canvas.ctx, text) }
+
+priv fn Host.step<S: Screens<Msg>, Msg: std.Storable>(mut h: Host<Msg>, s: S) {
+    h.scene.invalidate()
+    let fonts = h.fonts
+    let _ = h.scene.step_with(s, mut h.sheet, fonts) { s, mut v =>
+        v.sync_measure_host(ui.engine.HostText { handle: 1 })
+        provide { Measured(fonts) } {
+            for pass: u8 in 0..ui.engine.MAX_MEASURE_PASSES {
+                Screens.draw(s, fonts, mut v)
+                if !ui.finish_or_retry_measure_draw(mut v, pass) { break }
+            }
+        }
+    }
+}
+
+/// Lays out the screen as it is now. A list always has a button in focus, and starts at its first.
+priv fn Host.lay_out<S: Screens<Msg>, Msg: std.Clone + std.Storable>(mut h: Host<Msg>, s: S) needs { Ink } {
+    // A letter nobody has measured yet was laid out at a guessed width.
+    for _ in 0..4 {
+        h.step(s)
+        let fresh = false
+        for r in h.sheet.fb.runs {
+            let (from, to) = (r.byte_off.to_u64(), r.byte_off.to_u64() + r.byte_len.to_u64())
+            if to <= h.sheet.text.len() && h.fonts.learn(h.canvas.ctx, h.sheet.text.view_of()[from..to]) { fresh = true }
+        }
+        if !fresh { break }
+    }
+    let now = h.scene.focused()
+    if h.bound(CLICK) || h.bound(CLICK_AGAIN) { if !now.is_none() { h.focus(.Focus { id: ui.Id.none() }) } }
+    else if h.scene.rect_of(now).is_none() { h.focus(.Key { key: .Tab }) }
+}
+
+/// Whether the screen gives `key` a meaning of its own.
+fn Host.bound<Msg>(h: Host<Msg>, key: ui.KeyIn) -> bool {
+    for k in h.scene.slab.v.decl.keys { if k.key == key { return true } }
+    false
+}
+
+/// The screen's name and the button in focus, which is what a click would press.
+priv fn Host.name<S: Screens<Msg>, Msg>(h: Host<Msg>, s: S) -> str { "${Screens.name(s)} ${h.scene.focused().bits}" }
+
+/// Draws the screen and returns the packed frame.
+pub fn Host.frame<S: Screens<Msg>, Msg: std.Clone + std.Storable>(mut h: Host<Msg>, s: S) -> Vec<u8> needs { Ink } {
+    h.lay_out(s)
+    h.sheet.paint(h.canvas, h.fonts)
+    h.drawn = h.name(s)
+    let frame = h.canvas.packed()
+    // The toolkit marks focus with a light tint, which has no shade here, so the button is inverted.
+    if h.scene.rect_of(h.scene.focused()) is .Some(at) && !frame.is_empty() { invert(mut frame, at) }
+    frame
+}
+
+/// Whether the last frame drawn gives the controls a meaning they no longer have.
+pub fn Host.stale<S: Screens<Msg>, Msg>(h: Host<Msg>, s: S) -> bool { h.drawn != h.name(s) }
+
+/// Whether the last frame drawn gives Back a use, so Lapis should pass it on instead of leaving.
+pub fn Host.takes_back<Msg>(h: Host<Msg>) -> bool { h.bound(BACK) }
+
+/// `Window.submit` took the last frame drawn.
+pub fn Host.sent<Msg>(mut h: Host<Msg>) { h.presses.flight = .Some(h.drawn.clone()) }
+
+/// Applies one event from the window to the screen as it is now. True when a control meant something.
+/// Pausing or clearing what is private when the window is hidden is up to the app.
+pub fn Host.event<S: Screens<Msg>, Msg: std.Clone + std.Storable>(mut h: Host<Msg>, mut s: S, e: lapis.Event) -> bool needs { Ink } {
+    let view = PressView {}
+    if e.kind == lapis.BACK || e.kind == lapis.INPUT {
+        // The bindings have to be this screen's, even when it was never drawn.
+        h.lay_out(s)
+        view = PressView { name: h.name(s), keys: [k.key for k in h.scene.slab.v.decl.keys], list: !h.scene.focused().is_none() }
+    }
+    let (presses, means) = press_next(h.presses, view, e)
+    h.presses = presses
+    match means {
+        .Nothing => false
+        .Key(key) => { h.key(mut s, key); true }
+        .Move { back } => { h.focus(.Key { key: .Tab, mods: ui.Mods { shift: back } }); false }
+    }
+}
+
+/// Forgets a control that is down. Call it when anything a screen names changed.
+pub fn Host.release<Msg>(mut h: Host<Msg>) { h.presses.held = .None }
+
+/// Moves the focus, which no screen has a message for.
+priv fn Host.focus<Msg: std.Clone + std.Storable>(mut h: Host<Msg>, event: ui.Input) {
+    let nothing = ()
+    h.scene.input_with(mut nothing, event, { _, mut _v => () }, { mut _n, move _msg, move cmds => cmds })
+}
+
+/// Sends one key through the toolkit, and the message it leads to into the screen. Nothing is drawn here,
+/// because the next `step` draws the screen afresh.
+priv fn Host.key<S: Screens<Msg>, Msg: std.Clone + std.Storable>(mut h: Host<Msg>, mut s: S, key: ui.KeyIn) {
+    h.scene.input_with(mut s, .Key { key }, { _, mut _v => () }) { mut s, move msg, move cmds =>
+        Screens.on(mut s, msg)
+        cmds
+    }
+}

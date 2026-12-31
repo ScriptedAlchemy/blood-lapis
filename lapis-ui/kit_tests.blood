@@ -1,0 +1,50 @@
+namespace lapis_ui
+
+/// The stock controls, unchanged, in the 1-bit theme. `LAPIS_UI_KIT=FILE.png blood test -k "stock"`
+/// writes the picture.
+@derive(Copy)
+struct Kit { crowded: bool = false }
+
+impl Screens<Say> for Kit {
+    fn name(k: Kit) -> str { "kit" }
+    fn on(mut k: Kit, say: Say) {}
+    fn draw(k: Kit, fonts: Fonts, mut v: ui.View<Say>) {
+        v.col("page", ui.Box { w: px(400.0), h: px(240.0), gap: 8.0, pad: ui.Insets.all(8.0) }) { mut v =>
+            ui.kit.tabs(mut v, "tabs", ["First", "Second", "Third"], 0, .Underline, THEME, { _ => Say.Ask })
+            v.row("small", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                ui.kit.badge(mut v, "count", "2", .Neutral, THEME)
+                ui.kit.badge(mut v, "name", "New", .Accent, THEME)
+                ui.kit.switch(mut v, "on", "On", true, Say.Ask, THEME)
+                ui.kit.switch(mut v, "off", "Off", false, Say.Ask, THEME)
+            }
+            ui.kit.segments(mut v, "modes", ["Small", "Medium", "Large"], 1, 300.0, THEME, { _ => Say.Ask })
+            ui.kit.progress_bar(mut v, "level", 0.6, 300.0, THEME)
+            ui.kit.callout(mut v, "problem", .Warn, "The battery is low.", "Connect a charger to USB 1.", THEME)
+            if k.crowded {
+                v.stack("over", ui.Box { h: px(20.0) }) { mut v =>
+                    line(mut v, "wide", "This line is far too long for the narrow box it was given", px(60.0), Type { size: 18.0, h: 20.0 })
+                }
+            }
+        }
+    }
+}
+
+test "stock controls stay visible in black and white, and a screen that does not fit is reported" {
+    provide { Ink, std.sys.Host } {
+        let fonts: Vec<ui.Font> = []
+        for size in [11.0f32, 12.0, 13.0, 18.0] {
+            for face in [ui.FACE_REGULAR, ui.FACE_BOLD] { fonts.push(ui.Font.sized(size, face)) }
+        }
+        let h = Host.open<Say>(fonts)
+        defer h.close()
+        let frame = h.frame(Kit {})
+        let file = std.os.env("LAPIS_UI_KIT") ?? ""
+        if !file.is_empty() { std.sys.Fs.write(file, png(frame))? }
+        for f in h.faults() { std.sys.Stdio.eprintln(f) }
+        // The unlit switch is a pale plate, so what shows is its outline.
+        assert h.sheet.undrawn() == 0 && h.words().contains("Off")
+        let _ = h.frame(Kit { crowded: true })
+        let wrong = std.text.join(h.faults(), "\n")
+        assert wrong.contains("wider than its box")
+    }
+}

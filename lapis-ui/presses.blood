@@ -1,0 +1,95 @@
+/// Which presses count, decided apart from drawing, the clock and the device.
+namespace lapis_ui
+
+/// How long a new screen has to be up before a press may agree to it.
+pub const SETTLE_NS: u64 = 600_000_000
+
+/// The screen people see, and when they first saw it.
+@derive(Eq)
+pub struct Glass { name: str, since: u64 }
+
+/// A control that is down. It counts for one showing of one screen.
+@derive(Copy, Eq)
+pub struct Held { code: u16, since: u64 }
+
+/// What is remembered from one event to the next.
+@derive(Eq)
+pub struct Presses {
+    /// The one frame the window lets be on its way, by the name of its screen.
+    flight: Option<str> = .None
+    glass: Option<Glass> = .None
+    held: Option<Held> = .None
+    settling: bool = false
+}
+
+/// The screen as it is when the event arrives: its name, the keys it gives a meaning, and whether it is
+/// a list with a button in focus.
+@derive(Eq)
+pub struct PressView { name: str = "", keys: Vec<ui.KeyIn> = [], list: bool = false }
+
+@derive(Copy, Eq)
+pub enum PressMeans {
+    Nothing
+    /// Send this key to the screen.
+    Key(ui.KeyIn)
+    /// Move the focus to the next button, or back to the one before.
+    Move { back: bool }
+}
+
+/// What one window event means for the screen as it is now, and what to remember.
+pub fn press_next(p: Presses, view: PressView, e: lapis.Event) -> (Presses, PressMeans) {
+    // Every press, release, swipe and Back ends a press that was under way, even one that is stale or
+    // means nothing. Only the matching release, right after its own press, gets to use it.
+    let next = p.clone()
+    match e.kind {
+        // The app left the screen or came back. What it showed before proves nothing.
+        lapis.VISIBLE | lapis.CLOSING => return (Presses {}, .Nothing)
+        lapis.PRESENTED => {
+            // The window vouches that this is about the frame in flight.
+            next.flight = .None
+            let .Some(name) = p.flight else { return (next, .Nothing) }
+            if p.glass is .Some(g) && g.name == name { return (next, .Nothing) }
+            next.glass = .Some(Glass { name: name.clone(), since: e.stamp })
+            next.held = .None
+            return (next, .Nothing)
+        }
+        lapis.DROPPED => { next.flight = .None; return (next, .Nothing) }
+        lapis.BACK | lapis.INPUT => {}
+        _ => return (next, .Nothing)
+    }
+    next.held = .None
+    if e.kind == lapis.BACK { return (next, if view.keys.contains(BACK) { .Key(BACK) } else { .Nothing }) }
+    if e.canceled() { return (next, .Nothing) }
+    let code = e.code()
+    if code == lapis.SELECT_UP && view.keys.contains(SIDE_STOP) {
+        next.settling = true
+        return (next, .Key(SIDE_STOP))
+    }
+    let .Some(glass) = p.glass else { return (next, .Nothing) }
+    if glass.name != view.name || e.stamp < glass.since { return (next, .Nothing) }
+    let since = glass.since
+    match code {
+        lapis.SELECT_DOWN | lapis.SENSOR_DOWN => {
+            let wait = if p.settling || view.keys.contains(SIDE_AGREE) { SETTLE_NS } else { 0 }
+            if e.stamp - since >= wait { next.held = .Some(Held { code, since }) }
+            (next, .Nothing)
+        }
+        lapis.SELECT_UP | lapis.SENSOR_UP => {
+            let .Some(down) = p.held else { return (next, .Nothing) }
+            // What went missing in a gap may have been the end of that press.
+            if e.gap || down.code + 1 != code || down.since != since { return (next, .Nothing) }
+            let key = if code == lapis.SELECT_UP { if view.keys.contains(SIDE_AGREE) { SIDE_AGREE } else { SIDE } }
+                else if view.keys.contains(CLICK_AGAIN) { CLICK_AGAIN } else { CLICK }
+            if !view.keys.contains(key) && (key != CLICK || !view.list) { return (next, .Nothing) }
+            next.settling = key == SIDE || key == CLICK
+            (next, .Key(key))
+        }
+        lapis.SWIPE_UP | lapis.SWIPE_DOWN | lapis.SWIPE_LEFT | lapis.SWIPE_RIGHT => {
+            next.settling = false
+            let key: ui.KeyIn = match code { lapis.SWIPE_UP => .Up, lapis.SWIPE_DOWN => .Down, lapis.SWIPE_LEFT => .Left, _ => .Right }
+            if view.keys.contains(key) { return (next, .Key(key)) }
+            (next, if code == lapis.SWIPE_UP || code == lapis.SWIPE_DOWN { .Move { back: code == lapis.SWIPE_UP } } else { .Nothing })
+        }
+        _ => (next, .Nothing)
+    }
+}

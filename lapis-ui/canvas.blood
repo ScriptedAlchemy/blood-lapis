@@ -1,0 +1,128 @@
+/// The Cairo surface and the packed frame.
+namespace lapis_ui
+
+pub const WIDTH: u64 = 400
+pub const HEIGHT: u64 = 240
+
+pub extern service Ink {
+    fn surface(format: i32, w: i32, h: i32) -> u64 = "cairo_image_surface_create"
+    fn create(surface: u64) -> u64 = "cairo_create"
+    fn destroy(ctx: u64) = "cairo_destroy"
+    fn finish(surface: u64) = "cairo_surface_destroy"
+    fn data(surface: u64) -> u64 = "cairo_image_surface_get_data"
+    fn flush(surface: u64) = "cairo_surface_flush"
+    fn copy(@ptr mut out: [u8], ptr: u64, n: u64) -> u64 = "memcpy"
+    fn operator(ctx: u64, op: i32) = "cairo_set_operator"
+    fn source(ctx: u64, r: f64, g: f64, b: f64, a: f64) = "cairo_set_source_rgba"
+    fn font(ctx: u64, font: std.ffi.CStr, slant: i32, weight: i32) = "cairo_select_font_face"
+    fn size(ctx: u64, size: f64) = "cairo_set_font_size"
+    fn font_extents(ctx: u64, @ptr mut size: [f64]) = "cairo_font_extents"
+    fn extents(ctx: u64, text: std.ffi.CStr, @ptr mut size: [f64]) = "cairo_text_extents"
+    fn at(ctx: u64, x: f64, y: f64) = "cairo_move_to"
+    fn to(ctx: u64, x: f64, y: f64) = "cairo_line_to"
+    fn curve(ctx: u64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) = "cairo_curve_to"
+    fn arc(ctx: u64, x: f64, y: f64, r: f64, a0: f64, a1: f64) = "cairo_arc"
+    fn join(ctx: u64) = "cairo_close_path"
+    fn part(ctx: u64) = "cairo_new_sub_path"
+    fn text(ctx: u64, text: std.ffi.CStr) = "cairo_show_text"
+    fn rect(ctx: u64, x: f64, y: f64, w: f64, h: f64) = "cairo_rectangle"
+    fn fill(ctx: u64) = "cairo_fill"
+    fn width(ctx: u64, w: f64) = "cairo_set_line_width"
+    fn dash(ctx: u64, @ptr lengths: [f64], n: i32, offset: f64) = "cairo_set_dash"
+    fn stroke(ctx: u64) = "cairo_stroke"
+    fn clip(ctx: u64) = "cairo_clip"
+    fn save(ctx: u64) = "cairo_save"
+    fn restore(ctx: u64) = "cairo_restore"
+}
+
+/// An 8-bit surface where 1.0 is paper and 0.0 is ink.
+pub struct Canvas { surface: u64, ctx: u64 }
+
+pub fn Canvas.open() -> Canvas needs { Ink } {
+    let surface = Ink.surface(2, 400, 240)
+    let ctx = Ink.create(surface)
+    Ink.operator(ctx, 1)
+    Canvas { surface, ctx }
+}
+
+pub fn Canvas.close(c: Canvas) needs { Ink } {
+    Ink.destroy(c.ctx)
+    Ink.finish(c.surface)
+}
+
+/// The frame as the compositor takes it: 50 bytes a row, leftmost pixel in the high bit, 1 is paper.
+/// Empty when Cairo has no surface to read.
+pub fn Canvas.packed(c: Canvas) -> Vec<u8> needs { Ink } {
+    Ink.flush(c.surface)
+    let p = Ink.data(c.surface)
+    if p == 0 { return [] }
+    let pixels = Vec.filled<u8>(WIDTH * HEIGHT, 0)
+    let _ = Ink.copy(mut pixels, p, WIDTH * HEIGHT)
+    pack(pixels)
+}
+
+pub fn pack(pixels: [u8]) -> Vec<u8> {
+    if pixels.len() != WIDTH * HEIGHT { return [] }
+    let frame = Vec.filled<u8>(WIDTH * HEIGHT / 8, 0)
+    for i in 0..frame.len() {
+        let bits: u8 = 0
+        for j in 0..8 {
+            bits = bits << 1
+            if pixels[i * 8 + j] >= 128 { bits = bits | 1 }
+        }
+        frame[i] = bits
+    }
+    frame
+}
+
+/// How far row `i` of a corner of radius `r` starts from the side. There is no grey to round with, so
+/// a small corner is cut in steps. A larger one, or a box that is all corner, follows the circle.
+pub fn inset(r: u64, i: u64, disc: bool) -> u64 {
+    if i >= r { return 0 }
+    if !disc && r < 4 { return r - i }
+    let up = r - i
+    r - std.f32.round((r * r - up * up).to_f32().sqrt()).to_u64()
+}
+
+/// Swaps ink and paper inside `r`, corners cut like a filled box of radius 2.
+pub fn invert(mut frame: Vec<u8>, r: ui.Rect) {
+    let (left, top) = (edge(r.x, WIDTH), edge(r.y, HEIGHT))
+    let (right, bottom) = (edge(r.right(), WIDTH), edge(r.bottom(), HEIGHT))
+    for y in top..bottom {
+        let cut = inset(2, std.num.min(y - top, bottom - 1 - y), false)
+        for x in left + cut..std.num.max(left + cut, right - std.num.min(cut, right)) {
+            let at = y * WIDTH / 8 + x / 8
+            frame[at] = frame[at] ^ (128u8 >> (x % 8).to_u8())
+        }
+    }
+}
+
+fn edge(v: f32, most: u64) -> u64 { std.num.min(std.f32.round(std.num.max<f32>(v, 0.0)).to_u64(), most) }
+
+/// A frame as a PNG, for looking at one on a computer.
+pub fn png(frame: [u8]) -> Vec<u8> {
+    let rows: Vec<u8> = []
+    for y in 0..HEIGHT {
+        rows.push(0)
+        for x in 0..WIDTH / 8 { rows.push(frame[y * WIDTH / 8 + x]) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([137, 80, 78, 71, 13, 10, 26, 10])
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(WIDTH.to_u32())
+    head.push_u32_be(HEIGHT.to_u32())
+    head.push_bytes([1, 0, 0, 0, 0])
+    chunk(mut out, "IHDR", head)
+    chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib(rows))
+    chunk(mut out, "IEND", [])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn chunk(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
+    let body = std.bytes.Bytes.new()
+    body.push_str(kind)
+    body.push_bytes(data)
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(body)
+    out.push_u32_be(std.hash.crc32(body))
+}

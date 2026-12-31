@@ -1,0 +1,83 @@
+/// The few shapes Lapis screens share: a line of text in a box of a known height, and pictures of
+/// the device's controls. A dot means press the sensor, and an arrow points the way the finger moves.
+namespace lapis_ui
+
+pub fn px(n: f32) -> ui.Sizing { .Fixed { pt: n } }
+
+/// How a line of text looks. `h` is the height of its box; the text sits in the middle of it.
+@derive(Copy)
+pub struct Type { size: f32, h: f32, bold: bool = false, white: bool = false, align: ui.TextAlign = .Left }
+
+/// Text whose box ends `below` px under its baseline, so that lines of different sizes standing on the
+/// lower edge of one row share a baseline. Both device fonts rise 0.905 and fall 0.212 of their size.
+pub fn Type.standing(size: f32, below: f32, bold: bool) -> Type { Type { size, h: 2.0 * below + 0.693 * size, bold } }
+
+pub fn Type.font(t: Type) -> ui.Font { ui.Font.aligned(t.size, if t.bold { ui.FACE_BOLD } else { ui.FACE_REGULAR }, t.align) }
+
+pub fn line<Msg>(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, t: Type) {
+    let style = v.style(ui.Style { font: t.font(), color: .Some(if t.white { paper() } else { ink() }) })
+    v.text_box(key, text, w, px(t.h), style)
+}
+
+/// Fills a box inside the container that was just opened, before its first child.
+pub fn fill<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, color: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: color })
+}
+
+/// A solid circle `d` wide, for an odd `d`.
+pub fn disc<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, d: f32, color: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, d, d), fill: color, radius: std.f32.floor(d / 2.0) })
+}
+
+/// A circle `d` wide drawn with a line `edge` thick.
+pub fn ring<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, d: f32, edge: f32, color: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(x, y, d, d), fill: ui.Color.clear(), radius: std.f32.floor(d / 2.0), border_w: edge, border_color: color
+    })
+}
+
+/// A picture `w` by `h` made of the marks `body` paints.
+pub fn picture<Msg>(mut v: ui.View<Msg>, key: str, w: f32, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    let g = v.open_stack(key, ui.Box.fixed(w, h))
+    v.decorative()
+    body(mut v)
+    v.end(move g)
+}
+
+@derive(Copy, Eq)
+pub enum Way { Up, Down, Left, Right }
+
+/// A solid arrow 6 px deep and 11 px across, in a box one px deeper at its base.
+pub fn arrow<Msg>(mut v: ui.View<Msg>, key: str, way: Way, color: ui.Color) {
+    let tall = way == .Left || way == .Right
+    let g = v.open_stack(key, if tall { ui.Box.fixed(7.0, 11.0) } else { ui.Box.fixed(11.0, 7.0) })
+    v.decorative()
+    for i: u64 in 0..6 {
+        let near = way == .Up || way == .Left
+        let from = if near { i } else { 5 - i }
+        let (at, start, long) = (i.to_f32() + (if near { 0.0 } else { 1.0 }), (5 - from).to_f32(), (2 * from + 1).to_f32())
+        if tall { fill(mut v, at, start, 1.0, long, color) } else { fill(mut v, start, at, long, 1.0, color) }
+    }
+    v.end(move g)
+}
+
+fn cross<Msg>(mut v: ui.View<Msg>) {
+    picture(mut v, "cross", 15.0, 15.0) { mut v =>
+        for i: u64 in 0..13 {
+            fill(mut v, i.to_f32(), i.to_f32() + 1.0, 3.0, 1.0, ink())
+            fill(mut v, (12 - i).to_f32(), i.to_f32() + 1.0, 3.0, 1.0, ink())
+        }
+    }
+}
+
+/// The black end of whatever a swipe up or down on the sensor changes. Lies flat unless it is taller
+/// than it is wide.
+pub fn swipes<Msg>(mut v: ui.View<Msg>, key: str, w: f32, h: f32) {
+    let style = v.style(ui.Style { bg: .Some(ink()), radius: 2.0 })
+    let box = ui.Box { w: px(w), h: px(h), gap: if w > h { 7.0 } else { 4.0 }, align: .Center, justify: .Center, style }
+    let g = if w > h { v.open_row(key, box) } else { v.open_col(key, box) }
+    arrow(mut v, "up", .Up, paper())
+    picture(mut v, "dot", 13.0, 13.0) { mut v => ring(mut v, 0.0, 0.0, 13.0, 2.0, paper()) }
+    arrow(mut v, "down", .Down, paper())
+    v.end(move g)
+}
