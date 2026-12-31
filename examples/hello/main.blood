@@ -1,0 +1,22 @@
+namespace example
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, lapis.Device, lapis.Ink } {
+        let window = lapis.Window.open("Hello", "chat") ?? return 1
+        defer window.close()
+        let page = lapis.Canvas.open()
+        defer page.close()
+        lapis.label(page.ctx, "Hello, Lapis", 90.0, 28.0)
+        let pixels = page.frame() ?? return 2
+        let dirty = true
+        loop {
+            let event = window.next() ?? return 3
+            if event.kind == lapis.CLOSING { return 0 }
+            if event.kind == lapis.VISIBLE || event.kind == lapis.DROPPED || event.kind == lapis.INPUT { dirty = true }
+            if dirty && window.requested {
+                if (window.submit(pixels, false) ?? return 4) { dirty = false }
+            }
+            if event.kind == 0 { std.time.sleep(std.time.millis(20)) }
+        }
+    }
+}
