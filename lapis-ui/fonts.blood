@@ -32,8 +32,9 @@ fn is_wide(b: [u8]) -> bool {
     false
 }
 
-/// Han, kana, Hangul and full-width forms are exactly as wide as the text is high.
-fn is_square(c: u32) -> bool { c >= 0x3000 && c < 0xA4D0 || c >= 0xAC00 && c < 0xD7A4 || c >= 0xFF01 && c < 0xFF61 }
+/// Han, kana and full-width forms are exactly as wide as the text is high. Hangul is not: the
+/// device's font draws it narrower, so it is measured like any other letter.
+fn is_square(c: u32) -> bool { c >= 0x3000 && c < 0xA4D0 || c >= 0xFF01 && c < 0xFF61 }
 
 /// Chinese and Japanese never start a line with these.
 fn hangs(c: u32) -> bool {
