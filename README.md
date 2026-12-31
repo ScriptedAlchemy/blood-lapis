@@ -126,3 +126,14 @@ On a cross-builder, pass `--target linux-arm64` to the build script with a confi
 ## Compatibility
 
 This implementation targets [Pamir's version 1 window protocol](https://docs.pamir.ai/hardware/window-protocol) and [audio API](https://docs.pamir.ai/hardware/audio). Inspect the installed release with `lapis hw app-window-manager` and `lapis hw audio`. Packet tests cover stale grants and frame packing. Offscreen drawing and capability reads have run on a Lapis One. Interactive input and microphone use still need hardware verification.
+
+## Build the example on a Mac
+
+The [hello application](examples/hello/) pins a public revision of the library. The cross-build script needs Blood 0.0.28, LLVM Clang 22, Zig and SSH access to your own Lapis with glibc 2.41. Set CLANG to the LLVM clang executable if the default is Apple's clang. The script copies shared libraries into a local ignored directory for linking. It makes no changes on the device.
+
+    cd examples/hello
+    blood pkg fetch
+    ./build.sh YOUR_LAPIS_SSH_HOST
+    file .blood/hello
+
+Copy only the resulting executable to your Lapis and run it in Lapis Terminal as the regular user. It opens a Hello window. End the app in What's open. Avoid launching over another app's recording or confirmation screen.
