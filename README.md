@@ -15,12 +15,8 @@ Create a package with the same library revision as the [Hello example](examples/
 ```sh
 blood new example
 cd example
-blood pkg add github:ScriptedAlchemy/blood-lapis@68d0f86ec06324ebf8d4e87704d38bab8f91ccce --name lapis --caps Process --allow-ffi
+blood pkg add github:ScriptedAlchemy/blood-lapis@0b30bae36f17605798f72fdd675c46894ea923cc --name lapis --caps Process --allow-ffi
 ```
-
-For the Process-only example, use `blood check example.main`. Blood 0.0.28's
-untargeted `blood check` also checks unused [monitor helpers](docs/api.md#external-monitor)
-and reports a missing `.Fs` grant. The example does not need that grant.
 
 Build for Linux ARM64 with `BLOOD_CPU=generic`. Blood's default ARM64 build enables instructions that can cause an illegal instruction on Lapis One. The target needs the matching shared libraries. Audio also needs the GStreamer PulseAudio plugins.
 
