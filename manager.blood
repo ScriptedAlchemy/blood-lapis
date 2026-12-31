@@ -1,0 +1,99 @@
+namespace lapis
+
+pub struct Capabilities {
+    version: u32, width: u16, height: u16, stride: u16, format: str,
+    max_fps: u8, max_title_bytes: u16, max_windows: u8,
+    icon_version: u16, icon_sha256: str
+}
+
+@derive(Copy, Eq)
+pub struct Chrome { inset: u16, x: u16, y: u16, width: u16, height: u16 }
+
+pub struct WindowInfo { path: str, generation: u32, pid: u32, title: str, icon: str }
+pub struct Presentation { generation: u64, mode: str, target: WindowInfo }
+
+pub fn Bus.capabilities(b: Bus) -> Capabilities needs { Device } fails { Error } {
+    let m = b.call("AppWindowManager","GetCapabilities",[],"uqqqsyqyqs")?
+    defer m.close()
+    Capabilities {
+        version: m.uint()?, width: m.word()?, height: m.word()?, stride: m.word()?,
+        format: m.text()?, max_fps: m.byte()?, max_title_bytes: m.word()?,
+        max_windows: m.byte()?, icon_version: m.word()?, icon_sha256: m.text()?
+    }
+}
+
+pub fn Bus.chrome(b: Bus) -> Chrome needs { Device } fails { Error } {
+    let m = b.call("AppWindowManager","GetChromeCapabilities",[],"qqqqq")?
+    defer m.close()
+    Chrome { inset: m.word()?, x: m.word()?, y: m.word()?, width: m.word()?, height: m.word()? }
+}
+
+pub fn Bus.input_capabilities(b: Bus) -> u32 needs { Device } fails { Error } {
+    let m = b.call("AppWindowManager","GetInputCapabilities",[],"u") catch {
+        Error { name, message, code } => {
+            if name.ends_with(".UnknownMethod") { return 0 }
+            fail Error { name, message, code }
+        }
+    }
+    defer m.close()
+    m.uint()?
+}
+
+pub fn Bus.icons(b: Bus) -> Vec<str> needs { Device } fails { Error } {
+    let m = b.call("AppWindowManager","ListIcons",[],"as")?
+    defer m.close()
+    m.strings()?
+}
+
+fn Message.window_info(m: Message) -> WindowInfo needs { Device } fails { Error } {
+    WindowInfo { path: m.path()?, generation: m.uint()?, pid: m.uint()?, title: m.text()?, icon: m.text()? }
+}
+
+pub fn Bus.windows(b: Bus) -> Vec<WindowInfo> needs { Device } fails { Error } {
+    let m = b.call("AppWindowManager","ListWindows",[],"a(ouuss)")?
+    defer m.close()
+    let windows: Vec<WindowInfo> = []
+    m.enter(97)?
+    while m.more()? {
+        m.enter(114)?
+        windows.push(m.window_info()?)
+        m.leave()?
+    }
+    windows
+}
+
+pub fn Bus.presentation(b: Bus) -> Presentation needs { Device } fails { Error } {
+    let m = b.call("AppWindowManager","GetPresentationState",[],"tsouuss")?
+    defer m.close()
+    Presentation { generation: m.long()?, mode: m.text()?, target: m.window_info()? }
+}
+
+fn valid_title(title: str) -> bool {
+    if title.is_empty() || title.len() > 30 { return false }
+    for c in title.chars() { if c < 32 || c > 126 { return false } }
+    true
+}
+
+const AF_UNIX: i32 = 1
+const SOCK_SEQPACKET: i32 = 5
+const SOCK_NONBLOCK: i32 = 0x800
+const SOCK_CLOEXEC: i32 = 0x80000
+
+pub fn Bus.create_window(b: Bus, title: str, icon: str) -> Window needs { Device } fails { Error } {
+    if !valid_title(title) || icon.is_empty() { fail invalid("window title or icon") }
+    let caps = b.capabilities()?
+    let expected = Chrome { inset:4, x:0, y:215, width:400, height:25 }
+    if caps.version != 1 || caps.width != 400 || caps.height != 240 || caps.stride != 50 ||
+        caps.format != "MONO_1BPP_MSB_FIRST" || b.chrome()? != expected {
+        fail Error { name: "IncompatibleCapabilities" }
+    }
+    if title.len() > caps.max_title_bytes.to_u64() || !b.icons()?.contains(icon) { fail invalid("window title or icon") }
+    let input = b.input_capabilities()?
+    let pair = Vec.filled<i32>(2,0)
+    transport(Device.pair(AF_UNIX,SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC,0,mut pair))?
+    defer { let _ = Device.close(pair[1]) }
+    errdefer { let _ = Device.close(pair[0]) }
+    let m = b.call("AppWindowManager","CreateWindow",[.Text(title.clone()),.Text(icon.clone()),.Fd(pair[1])],"o")?
+    defer m.close()
+    Window { fd: pair[0], path: m.path()?, input_caps: input }
+}
