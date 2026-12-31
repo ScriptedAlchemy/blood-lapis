@@ -4,8 +4,8 @@ Lock {
       name: "lapis"
       url: "https://github.com/ScriptedAlchemy/blood-lapis.git"
       version: "0.1.0"
-      commit: "d3d678d183ab6bb265f7136bd125589c5508e0f0"
-      hash: "blake3:9be72d90dd729dc2a00cd616d0a9b96d48c21d3fdae3c13bcf2a417a90243ca0"
+      commit: "68d0f86ec06324ebf8d4e87704d38bab8f91ccce"
+      hash: "blake3:82c5526819ea4abfa1139a293f9576e1f6343aaf456697c30f26a8e3e5cbc63a"
       caps: [.Process]
       allow_ffi: true
     }

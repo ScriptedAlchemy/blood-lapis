@@ -15,8 +15,12 @@ Create a package with the same library revision as the [Hello example](examples/
 ```sh
 blood new example
 cd example
-blood pkg add github:ScriptedAlchemy/blood-lapis@d3d678d183ab6bb265f7136bd125589c5508e0f0 --name lapis --caps Process --allow-ffi
+blood pkg add github:ScriptedAlchemy/blood-lapis@68d0f86ec06324ebf8d4e87704d38bab8f91ccce --name lapis --caps Process --allow-ffi
 ```
+
+For the Process-only example, use `blood check example.main`. Blood 0.0.28's
+untargeted `blood check` also checks unused [monitor helpers](docs/api.md#external-monitor)
+and reports a missing `.Fs` grant. The example does not need that grant.
 
 Build for Linux ARM64 with `BLOOD_CPU=generic`. Blood's default ARM64 build enables instructions that can cause an illegal instruction on Lapis One. The target needs the matching shared libraries. Audio also needs the GStreamer PulseAudio plugins.
 
@@ -86,10 +90,8 @@ The app submits a frame only when the window manager requests one. It leaves foc
 ## Check an external monitor
 
 The display helpers need filesystem access to read the connector status.
-Use a revision supporting [consumer-selected grants](docs/api.md#external-monitor),
-set `caps: [.Process, .Fs]` on the application's `lapis` dependency and run
-`blood pkg lock`. The older Hello pin above predates this support. This query
-does not open a window.
+Set `caps: [.Process, .Fs]` on the application's `lapis` dependency and run
+`blood pkg lock`. This query does not open a window.
 
 ```blood
 namespace example
