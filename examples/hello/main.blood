@@ -2,19 +2,28 @@ namespace example
 
 pub fn main() -> u8 {
     provide { std.sys.Host, lapis.Device, lapis.Ink } {
-        let window = lapis.Window.open("Hello", "chat") ?? return 1
+        let bus = lapis.Bus.open() ?? return 1
+        defer bus.close()
+        let icons = bus.icons() ?? return 1
+        if icons.is_empty() { return 1 }
+        let window = bus.create_window("Hello", icons[0]) ?? return 2
         defer window.close()
         let page = lapis.Canvas.open()
         defer page.close()
         lapis.label(page.ctx, "Hello, Lapis", 90.0, 28.0)
-        let pixels = page.frame() ?? return 2
+        let pixels = page.frame() ?? return 3
+        let options = lapis.FrameOptions {
+            back: if window.input_caps & 1 != 0 { .Some(false) } else { .None }
+        }
         let dirty = true
         loop {
-            let event = window.next() ?? return 3
+            let event = window.next() ?? return 4
             if event.kind == lapis.CLOSING { return 0 }
-            if event.kind == lapis.VISIBLE || event.kind == lapis.DROPPED || event.kind == lapis.INPUT { dirty = true }
+            if event.kind == lapis.VISIBLE || event.kind == lapis.DROPPED {
+                dirty = true
+            }
             if dirty && window.requested {
-                if (window.submit(pixels, false) ?? return 4) { dirty = false }
+                if (window.submit_with(pixels, options) ?? return 5) { dirty = false }
             }
             if event.kind == 0 { std.time.sleep(std.time.millis(20)) }
         }

@@ -11,6 +11,7 @@ pub extern service Device {
     fn recv(fd: i32, @ptr mut data: [u8], len: u64, flags: i32) -> i64 fails { std.os.Errno } = "recv"
     fn send(fd: i32, @ptr data: [u8], len: u64, flags: i32) -> i64 fails { std.os.Errno } = "send"
     fn connect(mut bus: u64) -> i32 = "sd_bus_open_system"
+    fn close_bus(bus: u64) -> u64 = "sd_bus_close_unref"
     fn disconnect(bus: u64) -> u64 = "sd_bus_unref"
     fn create(bus: u64, mut msg: u64, dest: std.ffi.CStr, path: std.ffi.CStr, interface: std.ffi.CStr, method: std.ffi.CStr) -> i32 = "sd_bus_message_new_method_call"
     fn append(msg: u64, kind: i8, value: u64) -> i32 = "sd_bus_message_append_basic"
@@ -19,6 +20,28 @@ pub extern service Device {
     fn read(msg: u64, kind: i8, mut value: u64) -> i32 = "sd_bus_message_read_basic"
     fn drop_msg(msg: u64) -> u64 = "sd_bus_message_unref"
     fn length(ptr: u64) -> u64 = "strlen"
+    fn request(bus: u64, msg: u64, timeout: u64, mut error: NativeError, mut reply: u64) -> i32 = "sd_bus_call"
+    fn free_error(mut error: NativeError) = "sd_bus_error_free"
+    fn append_number(msg: u64, kind: i8, mut value: u64) -> i32 = "sd_bus_message_append_basic"
+    fn append_bytes(msg: u64, kind: i8, data: [u8]) -> i32 = "sd_bus_message_append_array"
+    fn begin(msg: u64, kind: i8, contents: std.ffi.CStr) -> i32 = "sd_bus_message_open_container"
+    fn end(msg: u64) -> i32 = "sd_bus_message_close_container"
+    fn enter(msg: u64, kind: i8, contents: u64) -> i32 = "sd_bus_message_enter_container"
+    fn leave(msg: u64) -> i32 = "sd_bus_message_exit_container"
+    fn rewind(msg: u64, complete: i32) -> i32 = "sd_bus_message_rewind"
+    fn skip(msg: u64, types: std.ffi.CStr) -> i32 = "sd_bus_message_skip"
+    fn at_end(msg: u64, complete: i32) -> i32 = "sd_bus_message_at_end"
+    fn signature(msg: u64, sig: std.ffi.CStr) -> i32 = "sd_bus_message_has_signature"
+    fn read_double(msg: u64, kind: i8, mut value: f64) -> i32 = "sd_bus_message_read_basic"
+    fn read_bytes(msg: u64, kind: i8, mut ptr: u64, mut size: u64) -> i32 = "sd_bus_message_read_array"
+    fn add_match(bus: u64, slot: u64, rule: std.ffi.CStr, callback: u64, data: u64) -> i32 = "sd_bus_add_match"
+    fn process(bus: u64, mut msg: u64) -> i32 = "sd_bus_process"
+    fn wait(bus: u64, timeout_us: u64) -> i32 = "sd_bus_wait"
+    fn sender(msg: u64) -> u64 = "sd_bus_message_get_sender"
+    fn interface(msg: u64) -> u64 = "sd_bus_message_get_interface"
+    fn member(msg: u64) -> u64 = "sd_bus_message_get_member"
+    fn path(msg: u64) -> u64 = "sd_bus_message_get_path"
+    fn message_type(msg: u64, mut kind: u8) -> i32 = "sd_bus_message_get_type"
     fn init(argc: u64, argv: u64) = "gst_init"
     fn pipeline(desc: std.ffi.CStr, error: u64) -> u64 = "gst_parse_launch"
     fn lookup(pipe: u64, name: std.ffi.CStr) -> u64 = "gst_bin_get_by_name"
@@ -29,6 +52,16 @@ pub extern service Device {
     fn buffer(sample: u64) -> u64 = "gst_sample_get_buffer"
     fn size(buffer: u64) -> u64 = "gst_buffer_get_size"
     fn extract(buffer: u64, offset: u64, @ptr mut data: [u8], len: u64) -> u64 = "gst_buffer_extract"
+    fn gst_bus(pipe: u64) -> u64 = "gst_element_get_bus"
+    fn gst_pop(bus: u64, timeout_ns: u64, types: u32) -> u64 = "gst_bus_timed_pop_filtered"
+    fn gst_named(msg: u64, name: std.ffi.CStr) -> i32 = "gst_message_has_name"
+    fn gst_drop(msg: u64) = "gst_message_unref"
+    fn queued(source: u64) -> u64 = "gst_app_src_get_current_level_bytes"
+    fn allocate(allocator: u64, size: u64, params: u64) -> u64 = "gst_buffer_new_allocate"
+    fn fill(buf: u64, offset: u64, data: [u8]) -> u64 = "gst_buffer_fill"
+    fn free_buffer(buf: u64) = "gst_buffer_unref"
+    fn push_buffer(source: u64, buf: u64) -> i32 = "gst_app_src_push_buffer"
+    fn eos(source: u64) -> i32 = "gst_app_src_end_of_stream"
     fn unref(sample: u64) = "gst_sample_unref"
 }
 
@@ -50,37 +83,6 @@ pub fn route() -> str needs { std.sys.Process } {
 
 pub fn window_query(method: str) -> str needs { std.sys.Process } {
     system_query(["--timeout=450ms","call","ai.pamir.Lapis1","/ai/pamir/Lapis1/AppWindowManager","ai.pamir.Lapis1.AppWindowManager",method.clone()])
-}
-
-fn create_window(fd: i32, title: str, icon_name: str) -> str needs { Device, std.sys.Process } fails { Problem } {
-    if !window_query("GetCapabilities").contains(" 1 400 240 50 \"MONO_1BPP_MSB_FIRST\"") ||
-        window_query("GetChromeCapabilities") != "qqqqq 4 0 215 400 25" || window_query("GetInputCapabilities") != "u 3" { fail Problem {} }
-    let icons = window_query("ListIcons")
-    if title.is_empty() || title.len() > 30 || icon_name.is_empty() { fail Problem {} }
-    for c in title.chars() { if c < 32 || c > 126 { fail Problem {} } }
-    for c in icon_name.chars() { if c < 48 || c > 122 || (c > 57 && c < 65) || (c > 90 && c < 97) { fail Problem {} } }
-    if !icons.contains("\"$icon_name\"") { fail Problem {} }
-    let bus: u64 = 0
-    if Device.connect(mut bus) < 0 { fail Problem {} }
-    defer { let _ = Device.disconnect(bus) }
-    let msg: u64 = 0
-    if Device.create(bus,mut msg,c"ai.pamir.Lapis1",c"/ai/pamir/Lapis1/AppWindowManager",c"ai.pamir.Lapis1.AppWindowManager",c"CreateWindow") < 0 { fail Problem {} }
-    defer { let _ = Device.drop_msg(msg) }
-    provide { std.mem.Arena } {
-        let app = std.ffi.CStr.from_str(title) catch { std.Malformed { .. } => fail Problem {} }
-        let icon = std.ffi.CStr.from_str(icon_name) catch { std.Malformed { .. } => fail Problem {} }
-        if Device.append(msg,115,app.as_ptr()) < 0 || Device.append(msg,115,icon.as_ptr()) < 0 { fail Problem {} }
-    }
-    let handle = fd
-    let reply: u64 = 0
-    if Device.append_fd(msg,104,mut handle) < 0 || Device.call(bus,msg,2000000,0,mut reply) < 0 { fail Problem {} }
-    defer { let _ = Device.drop_msg(reply) }
-    let ptr: u64 = 0
-    if Device.read(reply,111,mut ptr) <= 0 || ptr == 0 { fail Problem {} }
-    let n = Device.length(ptr)
-    let bytes = Vec.filled<u8>(n,0)
-    let _ = Device.copy(mut bytes,ptr,n)
-    std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail Problem {} }
 }
 
 pub struct Mic { pipe: u64, sink: u64 }
@@ -105,10 +107,15 @@ pub fn Mic.close(m: Mic) needs { Device } {
 }
 
 pub fn Mic.pull(m: Mic, mut out: std.bytes.Bytes) needs { Device } fails { Problem } {
+    let bus = Device.gst_bus(m.pipe)
+    if bus == 0 { fail Problem {} }
+    defer Device.release(bus)
+    check_audio(bus)?
+    let start = out.len()
     for _ in 0..32 {
         let sample = Device.sample(m.sink,0)
         if sample == 0 {
-            if Device.ended(m.sink) != 0 { fail Problem {} }
+            if out.len() == start && Device.ended(m.sink) != 0 { fail Problem {} }
             break
         }
         defer Device.unref(sample)

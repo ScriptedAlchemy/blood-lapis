@@ -1,0 +1,54 @@
+namespace lapis
+
+/// USB 1 DisplayPort hotplug state. UsbPd.altmode alone is inconclusive.
+pub fn monitor_connected() -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for entry in std.sys.Fs.list("/sys/class/drm")? {
+        if entry.name.starts_with("card") && entry.name.ends_with("-DP-1") {
+            let status = std.sys.Fs.read_text("/sys/class/drm/${entry.name}/status")?
+            if status.trim() == "connected" { return true }
+        }
+    }
+    false
+}
+
+fn kiosk_command(uri: str, environment: str) -> std.sys.Command fails { Error } {
+    if !uri.starts_with("https://") && !uri.starts_with("http://") && !uri.starts_with("file:///") {
+        fail invalid("expected HTTP(S) or an absolute file URI")
+    }
+    let cmd = std.sys.command("/usr/bin/env")
+    let display = false
+    for line in environment.lines() {
+        if line.starts_with("WAYLAND_DISPLAY=") && line.len() > 16 {
+            display = true
+            cmd.args.push(line.clone())
+        } else if line.starts_with("XDG_RUNTIME_DIR=") {
+            cmd.args.push(line.clone())
+        }
+    }
+    if !display { fail Error { name: "NoWaylandDisplay" } }
+    cmd.args.push("/usr/bin/chromium")
+    cmd.args.push("--ozone-platform=wayland")
+    cmd.args.push("--kiosk")
+    cmd.args.push("--class=page")
+    cmd.args.push(uri.clone())
+    cmd
+}
+
+/// Covers USB 1 until the child exits. The caller must wait or abort its own child.
+pub fn show_page(uri: str) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.Malformed } {
+    if !monitor_connected()? { fail Error { name: "MonitorDisconnected" } }
+    let env = std.sys.Fs.read_text("/run/lapis-display/wayland.env")?
+    let cmd = kiosk_command(uri,env)?
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Null
+    options.stderr = .Null
+    std.sys.spawn_io(cmd,options)?
+}
+
+test "kiosk keeps a URL one argument and accepts only Wayland settings" {
+    let uri = "file:///tmp/a b.html"
+    let cmd = kiosk_command(uri,"WAYLAND_DISPLAY=/run/lapis-display/wayland-1\nOTHER=value\n")?
+    assert cmd.args.len() == 6 && cmd.args[5] == uri && cmd.args[4] == "--class=page"
+    assert (try kiosk_command("--flag","WAYLAND_DISPLAY=x")).is_err()
+    assert (try kiosk_command(uri,"")).is_err()
+}

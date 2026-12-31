@@ -1,0 +1,87 @@
+namespace lapis
+
+@derive(Copy)
+pub struct Vector { x: f64, y: f64, z: f64 }
+@derive(Copy)
+pub struct Quaternion { w: f64, x: f64, y: f64, z: f64 }
+pub struct Sample { monotonic_ns: i64, accel: Vector, gyro: Vector, orientation: Quaternion }
+pub struct Motion { accel: Vector, gyro: Vector, orientation: Quaternion, mount_matrix: str, die_c: Option<f64> }
+
+fn Message.vector(m: Message) -> Vector needs { Device } fails { Error } {
+    m.enter(114)?
+    let value = Vector { x: m.real()?, y: m.real()?, z: m.real()? }
+    m.leave()?
+    value
+}
+
+fn Message.orientation(m: Message) -> Quaternion needs { Device } fails { Error } {
+    m.enter(114)?
+    let value = Quaternion { w: m.real()?, x: m.real()?, y: m.real()?, z: m.real()? }
+    m.leave()?
+    value
+}
+
+fn Message.samples(m: Message) -> Vec<Sample> needs { Device } fails { Error } {
+    let samples: Vec<Sample> = []
+    m.enter(97)?
+    while m.more()? {
+        m.enter(114)?
+        samples.push(Sample {
+            monotonic_ns: m.basic(120)?.to_i64(), accel: m.vector()?, gyro: m.vector()?, orientation: m.orientation()?
+        })
+        m.leave()?
+    }
+    samples
+}
+
+pub fn Bus.motion(b: Bus) -> Motion needs { Device } fails { Error } {
+    let m = b.properties("Imu")?
+    defer m.close()
+    let die_c: Option<f64> = if m.find("DieTemperature")? { .Some(m.real()?) } else { .None }
+    Motion {
+        accel: m.field("Accel")?.vector()?, gyro: m.field("Gyro")?.vector()?,
+        orientation: m.field("Orientation")?.orientation()?, mount_matrix: m.field("MountMatrix")?.text()?, die_c
+    }
+}
+
+pub fn Bus.die_temperature(b: Bus) -> f64 needs { Device } fails { Error } {
+    let m = b.property("Imu","DieTemperature")?
+    defer m.close()
+    m.real()?
+}
+
+pub fn Bus.claim_sensor(b: Bus, interval_ms: u32) -> u64 needs { Device } fails { Error } {
+    let m = b.call("Imu","ClaimSensor",[.Uint(interval_ms)],"t")?
+    defer m.close()
+    m.long()?
+}
+
+pub fn Bus.release_sensor(b: Bus, token: u64) needs { Device } fails { Error } {
+    b.send("Imu","ReleaseSensor",[.Long(token)])?
+}
+
+/// Apply the kernel's row-major MountMatrix to a sensor-frame vector.
+pub fn to_device(matrix: str, v: Vector) -> Vector fails { Error } {
+    let rows = matrix.split(";")
+    if rows.len() != 3 { fail invalid("MountMatrix") }
+    let out: Vec<f64> = []
+    for row in rows {
+        let parts = row.split(",")
+        if parts.len() != 3 { fail invalid("MountMatrix") }
+        let values: Vec<f64> = []
+        for part in parts {
+            let n = std.num.parse_f64(part.trim()) catch { std.Malformed { .. } => fail invalid("MountMatrix") }
+            values.push(n)
+        }
+        out.push(values[0]*v.x + values[1]*v.y + values[2]*v.z)
+    }
+    Vector { x: out[0], y: out[1], z: out[2] }
+}
+
+test "mount matrix rotates chip axes" {
+    let v = Vector { x:1.0, y:2.0, z:3.0 }
+    let mapped = to_device("0, 1, 0; 1, 0, 0; 0, 0, -1",v)?
+    assert mapped.x == 2.0 && mapped.y == 1.0 && mapped.z == -3.0
+    assert (try to_device("",v)).is_err()
+    assert (try to_device("1;2;3",v)).is_err()
+}

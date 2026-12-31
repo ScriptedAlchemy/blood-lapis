@@ -1,0 +1,82 @@
+namespace lapis
+
+test "wire format, stale grants and hiding" {
+    let w = Window { fd:-1, path:"", requested:true, grant: Grant { token:19, window:1, generation:2, visibility:3 } }
+    let p = w.packet(Vec.filled<u8>(12000,255),true)?
+    assert p.len() == 12056 && p[10] == 11
+    assert std.bytes.load_u64_le(p,32) == 19 && std.bytes.load_u32_le(p,48) == 12000
+    w.requested = false
+    assert w.decode(control(REQUEST,0,3,1,20))?.kind == 0 && !w.requested
+    assert w.decode(control(REQUEST,0,3,1,19))?.kind == REQUEST && w.requested
+    assert w.decode(control(VISIBLE,0x200,4,0,0))?.kind == VISIBLE && !w.requested
+    assert (try w.packet(Vec.filled<u8>(12000,255),false)).is_err()
+}
+
+test "negotiated frame flags and terminal receipt mismatch" {
+    let w = Window { fd:-1, path:"", input_caps:0, requested:true, grant: Grant { token:19, window:1, generation:2, visibility:3 } }
+    let bits = Vec.filled<u8>(12000,0)
+    assert w.packet(bits,true)?[10] == 1
+    assert (try w.packet_with(bits,FrameOptions { takes_input:true })).is_err()
+    w.input_caps = 1
+    assert w.packet(bits,false)?[10] == 5
+    w.input_caps = 2
+    assert w.packet(bits,true)?[10] == 9
+    w.requested = false
+    w.in_flight = true
+    w.sequence = 1
+    w.sent_input = true
+    assert w.decode(control(PRESENTED,0,3,1,19))?.kind == PRESENTED && w.presented == 1 && w.displayed_input
+    assert !w.decode(control(INPUT,SELECT_DOWN,3,1,19))?.gap
+    let up = w.decode(control(INPUT,SELECT_UP | CANCELED,3,3,19))?
+    assert up.gap && up.canceled() && up.code() == SELECT_UP
+    assert (try w.decode(control(PRESENTED,0,3,3,19))).is_err() && w.closed && w.grant.token == 0
+}
+
+fn control(kind: u16, flags: u16, visibility: u32, serial: u64, token: u64) -> Vec<u8> {
+    let e = std.bytes.Bytes.new()
+    e.push_str("LPFW")
+    e.push_u16_le(1)
+    e.push_u16_le(kind)
+    e.push_u16_le(56)
+    e.push_u16_le(flags)
+    e.push_u32_le(1)
+    e.push_u32_le(2)
+    e.push_u32_le(visibility)
+    e.push_u64_le(serial)
+    e.push_u64_le(token)
+    e.push_u64_le(0)
+    e.push_u64_le(0)
+    std.bytes.Bytes.into_vec(move e)
+}
+
+test "visibility revokes an unanswered frame and ignores its late receipt" {
+    let w = Window { fd:-1, path:"" }
+    assert w.decode(control(VISIBLE,0x101,3,0,19))?.kind == VISIBLE
+    w.in_flight = true
+    w.sequence = 1
+    assert w.decode(control(VISIBLE,0x300,4,0,0))?.kind == VISIBLE
+    assert !w.in_flight && w.grant.token == 0
+    assert w.decode(control(DROPPED,3,3,1,19))?.kind == 0 && w.grant.visibility == 4
+    let closing = control(CLOSING,6,0,0,0)
+    assert w.decode(closing)?.kind == CLOSING && w.closed
+    assert (try w.decode(closing)).is_err()
+}
+
+test "malformed packets cannot grant a frame or cancel a button down" {
+    let w = Window { fd:-1, path:"", grant:Grant { window:1, generation:2, visibility:1, token:1 } }
+    let e = control(REQUEST,0,1,1,1)
+    let offsets: Vec<u64> = [0,4,6,8,10,12,16,20,24,32,48,52]
+    for offset in offsets {
+        let candidate = Window { fd:-1, path:"", grant:w.grant }
+        let bad = e.clone()
+        bad[offset] = if e[offset] == 0 { 1 } else { 0 }
+        assert (try candidate.decode(bad)).is_err() && candidate.closed && !candidate.requested
+    }
+    assert (try w.decode(control(INPUT,SELECT_DOWN | CANCELED,1,1,1))).is_err() && w.closed
+}
+
+test "window titles are printable ASCII of at most thirty bytes" {
+    assert valid_title("123456789012345678901234567890")
+    assert !valid_title("1234567890123456789012345678901")
+    assert !valid_title("") && !valid_title("a\nb") && !valid_title("é")
+}

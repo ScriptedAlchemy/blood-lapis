@@ -3,6 +3,6 @@ Package {
     toolchain: "0.0.28"
     entry: "example.main"
     deps: [
-        Dep { name: "lapis", source: .Git { url: "https://github.com/ScriptedAlchemy/blood-lapis.git", rev: "31306f86f54368ff2ffbcf41bed3f47e0af51adb" }, caps: [.Process], allow_ffi: true }
+        Dep { name: "lapis", source: .Git { url: "https://github.com/ScriptedAlchemy/blood-lapis.git", rev: "d3d678d183ab6bb265f7136bd125589c5508e0f0" }, caps: [.Process], allow_ffi: true }
     ]
 }

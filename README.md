@@ -1,62 +1,136 @@
 # Blood for Lapis One
 
-A Blood library for Pamir's Lapis One. Open a native window, draw monochrome frames, handle physical input and read audio through PipeWire. No application server or account required. This is an independent project.
+Use Blood to build a screen app, read sensors, stream audio, or work with the ports on a [Pamir Lapis One](https://docs.pamir.ai/hardware). This independent library talks to the device locally.
 
 ## Install
 
-Use Blood 0.0.28. In your application's Blood package, run the command below. Replace REV with a full commit hash from this repository. Commit the generated package.lock with your application.
+Use Blood 0.0.28. On a Linux builder, install the development libraries for systemd, Cairo, GStreamer, GStreamer App, and GObject. On Debian, run the following command.
 
-    blood pkg add github:ScriptedAlchemy/blood-lapis@REV --name lapis --caps Process --allow-ffi
+```sh
+sudo apt install libsystemd-dev libcairo2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libglib2.0-dev
+```
 
-The library invokes busctl to read system state. Native builds link libsystemd, Cairo, GStreamer, gstapp and GObject. Linux builders need the corresponding development packages. On older ARM64 hardware build with BLOOD_CPU=generic. A normal desktop build cannot open a Lapis window. Run the packet and bitmap tests anywhere with `blood test`.
+Create a package with the same library revision as the [Hello example](examples/hello/). Commit the generated `package.lock` with your application.
+
+```sh
+blood new example
+cd example
+blood pkg add github:ScriptedAlchemy/blood-lapis@d3d678d183ab6bb265f7136bd125589c5508e0f0 --name lapis --caps Process --allow-ffi
+```
+
+Build for Linux ARM64 with `BLOOD_CPU=generic`. Blood's default ARM64 build enables instructions that can cause an illegal instruction on Lapis One. The target needs the matching shared libraries. Audio also needs the GStreamer PulseAudio plugins.
+
+## Read the battery
+
+Replace `main.blood` with this program. It prints the charge percentage and gauge state on your Lapis. A single `Bus` keeps the system D-Bus connection open until the function exits.
+
+```blood
+namespace example
+
+pub fn main() fails { lapis.Error, std.sys.IoError } {
+	provide { std.sys.Host, lapis.Device } {
+		let bus = lapis.Bus.open()?
+		defer bus.close()
+		let battery = bus.battery()?
+		std.sys.Stdio.write_out("${battery.percentage}% ${battery.state}\n")?
+	}
+}
+```
+
+On a Lapis with the build tools installed, run `BLOOD_CPU=generic blood run`. On a Linux ARM64 builder, build the executable and copy it to your device.
+
+```sh
+BLOOD_CPU=generic blood build example.main -o example-app
+```
 
 ## Draw a frame
 
-This example opens a window with the built-in chat icon. It has no microphone access. Use a printable ASCII title up to 30 bytes. Choose an icon from the installed ListIcons result.
+Use a login in the `lapis-display-client` group. Check with `id -nG`. Replace `main.blood` with the program below. It displays a greeting until you close the app in **What's open**.
 
 ```blood
 namespace example
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, lapis.Device, lapis.Ink } {
-        let window = lapis.Window.open("Hello", "chat") ?? return 1
-        defer window.close()
-        let page = lapis.Canvas.open()
-        defer page.close()
-        lapis.label(page.ctx, "Hello, Lapis", 90.0, 28.0)
-        let pixels = page.frame() ?? return 2
-        let dirty = true
-        loop {
-            let event = window.next() ?? return 3
-            if event.kind == lapis.CLOSING { return 0 }
-            if event.kind == lapis.VISIBLE || event.kind == lapis.DROPPED || event.kind == lapis.INPUT { dirty = true }
-            if dirty && window.requested {
-                if (window.submit(pixels, false) ?? return 4) { dirty = false }
-            }
-            if event.kind == 0 { std.time.sleep(std.time.millis(20)) }
-        }
-    }
+	provide { std.sys.Host, lapis.Device, lapis.Ink } {
+		let bus = lapis.Bus.open() ?? return 1
+		defer bus.close()
+		let icons = bus.icons() ?? return 1
+		if icons.is_empty() { return 1 }
+		let window = bus.create_window("Hello", icons[0]) ?? return 2
+		defer window.close()
+		let page = lapis.Canvas.open()
+		defer page.close()
+		lapis.label(page.ctx, "Hello, Lapis", 90.0, 28.0)
+		let pixels = page.frame() ?? return 3
+		let options = lapis.FrameOptions {
+			back: if window.input_caps & 1 != 0 { .Some(false) } else { .None }
+		}
+		let dirty = true
+		loop {
+			let event = window.next() ?? return 4
+			if event.kind == lapis.CLOSING { return 0 }
+			if event.kind == lapis.VISIBLE || event.kind == lapis.DROPPED {
+				dirty = true
+			}
+			if dirty && window.requested {
+				if (window.submit_with(pixels, options) ?? return 5) { dirty = false }
+			}
+			if event.kind == 0 { std.time.sleep(std.time.millis(20)) }
+		}
+	}
 }
 ```
 
-The screen takes 400 by 240 one-bit pixels, most significant bit first. A set bit is white. Keep four pixels clear at each edge and leave rows 215 through 239 for the system. For a custom renderer, pass a 96,000-byte ink mask to `lapis.pack`. Values of 128 or higher produce black. Invalid lengths return an empty vector.
+The app submits a frame only when the window manager requests one. It leaves focused input off and lets the system handle Back on releases that support it. See [screen and input](docs/api.md#screen-and-input) to build an interactive app.
 
-## Window lifecycle
+## Find an API
 
-Each process owns at most one window. Lapis requires the lapis-display-client group and focused input support. Window.open checks the hardware format and chrome, then passes a nonblocking Unix sequence-packet socket to the system window manager. Treat the window, canvas and mic as single-owner handles. Close each exactly once.
+| Task | Entry points |
+| --- | --- |
+| [Read hardware state](docs/api.md#hardware-state) | `bus.battery()`, `storage()`, `thermal()`, `power()`, `usb_pd()`, `usb_share()`, `fingerprint()` |
+| [Listen for changes](docs/api.md#signals-and-reconnects) | `bus.subscribe()`, `next_signal()`, `wait()` |
+| [Read motion](docs/api.md#motion) | `bus.motion()`, `claim_sensor()`, `release_sensor()`, `lapis.to_device()` |
+| [Draw and handle controls](docs/api.md#screen-and-input) | `bus.create_window()`, `lapis.Window`, `lapis.Canvas`, `lapis.pack()` |
+| [Light the strip](docs/api.md#light-strip) | `bus.acquire_led()`, `set_pixels()`, `start_preset()`, `release_led()` |
+| [Record, play, or route audio](docs/api.md#audio) | `bus.audio()`, `open_mic()`, `lapis.Speaker` |
+| [Read or replace the NFC tag](docs/api.md#nfc-tag) | `bus.read_ndef()`, `write_ndef()`, `lapis.ndef_uri()` |
+| [Show a page on USB 1](docs/api.md#external-monitor) | `lapis.monitor_connected()`, `lapis.show_page()` |
+| [Use KVM on USB 2](docs/api.md#kvm) | `bus.kvm()`, `capture_frame()`, `arm_hid_as()`, `disarm_hid()` |
+| [Work with GPIO or native buses](docs/gpio.md) | `bus.expansion()`, `lapis.discover()`, `read_pin()`, `pulse()`, `hold()`, `watch()`, `claim()` |
 
-- Window.next returns kind zero when idle or when an event belongs to a stale visibility grant. A visible grant has a nonzero token. Discard pending interactions on visibility changes.
-- Submit once per request. A false result preserves permission to retry. PRESENTED with the matching sequence means a frame reached the screen. DROPPED requests a redraw when the next credit arrives.
-- Set take_back to true to receive single Back. Double Back stays with the system. Input flags 1 and 2 mean Select down and up. Flags 3 and 4 cover the sensor button. Values 5 through 8 indicate swipes up, down, left and right. Values 9 and 10 indicate tap and hold. Bit 256 cancels a release. Reset held controls on cancellation or serial gaps. Send a frame after input even when the content stays the same.
-- Check Window.focused for sensitive actions. A system overlay can take focus. Treat CLOSING as final. The switcher can display the last frame, so clear private text before leaving.
+Run `lapis hw` and `lapis hw <name>` in the Lapis app's Terminal to check your release. Some SSH shells lack the command. The daemon also ships interface descriptions under `/usr/share/lapis-hwserviced/hardware`. The [API reference](docs/api.md) covers access, units, errors, and resource lifetimes.
 
-## Audio
+The library covers interfaces Pamir offers to applications. The system handles fingerprint enrollment, USB sharing consent, fan control, shutdown, and GPIO power. The companion app handles pairing and accounts.
 
-Call `lapis.route()` for the unmuted active input. An empty result means muted, unknown or unavailable. Mic.open starts the current PipeWire route immediately. Ask for consent and check the route first. Mic.pull appends available signed 16-bit little-endian mono PCM at 16 kHz to a caller-owned byte buffer. Drain it regularly. Close the mic on focus loss, mute, a route change or an error. The library never unmutes the device, stores audio or decides consent for you.
+## Verify a checkout
+
+```sh
+blood test --engine native
+blood check
+blood lint
+sh tools/check-examples.sh
+```
+
+The tests use local fixtures, including a shell process on private pipes for GPIO. The script builds each program above as a separate consumer and emits ARM64 Linux LLVM IR. It needs no device.
+
+### Run the Linux integration test
+
+On a Linux builder with the native libraries, install `dbus-daemon` and the Python bindings for GIO. Debian packages them as `dbus-daemon` and `python3-gi`. Run the following commands from the checkout.
+
+```sh
+sh tools/linux/build.sh
+python3 tools/linux/check.py .blood/linux-client
+```
+
+The test starts a private bus and a simulated Lapis service. It checks method signatures and arguments, descriptor transfer, a Cairo frame, signals, service loss, and a remote error. Silent PCM travels through an in-memory GStreamer pipeline. The test needs no Lapis hardware or device permissions.
+
+On a cross-builder, pass `--target linux-arm64` to the build script with a configured Linux toolchain. Copy `.blood/linux-client` and `tools/linux/check.py` to the Linux target. Run `python3 check.py ./linux-client` there.
 
 ## Compatibility
 
-This implementation targets [Pamir's version 1 window protocol](https://docs.pamir.ai/hardware/window-protocol) and [audio API](https://docs.pamir.ai/hardware/audio). Inspect the installed release with `lapis hw app-window-manager` and `lapis hw audio`. Packet tests cover stale grants and frame packing. Offscreen drawing and capability reads have run on a Lapis One. Interactive input and microphone use still need hardware verification.
+The library targets [Pamir's version 1 window protocol](https://docs.pamir.ai/hardware/window-protocol) and [audio API](https://docs.pamir.ai/hardware/audio). Inspect the installed release with `lapis hw app-window-manager` and `lapis hw audio`.
+
+On a Lapis One, the device checks covered status reads, motion samples, GPIO discovery and DisplayPort detection. The display confirmed a greeting frame. The LED service accepted a dim blue pattern and acknowledged its release. Physical input, audio capture and playback, NFC transfers, GPIO pin I/O, KVM capture and control, and fullscreen pages still need hardware verification.
 
 ## Build the example on a Mac
 

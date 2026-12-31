@@ -1,0 +1,50 @@
+namespace lapis
+
+pub fn Bus.tag_available(b: Bus) -> bool needs { Device } fails { Error } {
+    let m = b.property("Nfc","DeviceAvailable")?
+    defer m.close()
+    m.boolean()?
+}
+
+pub fn Bus.read_ndef(b: Bus) -> Vec<u8> needs { Device } fails { Error } {
+    let m = b.call("Nfc","ReadNdef",[],"ay")?
+    defer m.close()
+    m.bytes()?
+}
+
+/// Replaces the entire passive tag. Empty clears it. The daemon validates
+/// unchunked NDEF and checks the stored message by reading it back.
+pub fn Bus.write_ndef(b: Bus, message: Vec<u8>) needs { Device } fails { Error } {
+    if message.len() > 503 { fail invalid("NDEF message exceeds 503 bytes") }
+    b.send("Nfc","WriteNdef",[.Bytes(message.clone())])?
+}
+
+/// A single well-known URI record, with no prefix compression.
+pub fn ndef_uri(uri: str) -> Vec<u8> fails { Error } {
+    if uri.is_empty() || uri.len() > 495 { fail invalid("NDEF URI length") }
+    let n = uri.len()+1
+    let bytes = std.bytes.Bytes.new()
+    if n <= 255 {
+        bytes.push_byte(0xd1)
+        bytes.push_byte(1)
+        bytes.push_byte(n.to_u8())
+    } else {
+        bytes.push_byte(0xc1)
+        bytes.push_byte(1)
+        bytes.push_u32_be(n.to_u32())
+    }
+    bytes.push_byte(85)
+    bytes.push_byte(0)
+    bytes.push_str(uri)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+test "NDEF short and long URI records fit the tag exactly" {
+    let short = ndef_uri("https://pamir.ai")?
+    assert short.len() == 21 && short[0] == 0xd1 && short[2] == 17 && short[3] == 85 && short[4] == 0
+    let uri = "https://"
+    while uri.len() < 495 { uri.push("a") }
+    let long = ndef_uri(uri)?
+    assert long.len() == 503 && long[0] == 0xc1 && std.bytes.load_u32_be(long,2) == 496
+    assert (try ndef_uri("${uri}b")).is_err()
+}

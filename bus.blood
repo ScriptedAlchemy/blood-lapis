@@ -1,0 +1,263 @@
+namespace lapis
+
+/// Remote errors preserve the D-Bus name and message. Local errors have unqualified names.
+pub struct Error {
+    name: str,
+    message: str = "",
+    code: i32 = 0
+}
+
+@repr(C)
+pub struct NativeError {
+    name: u64 = 0,
+    message: u64 = 0,
+    need_free: i32 = 0
+}
+
+/// One connection owns all claims, arms and subscriptions made through it.
+pub linear struct Bus {
+    priv handle: u64,
+    priv owner: str = "",
+    priv subscribed: bool = false
+}
+
+pub fn Bus.open() -> Bus needs { Device } fails { Error } {
+    let handle: u64 = 0
+    transport(Device.connect(mut handle))?
+    Bus { handle }
+}
+
+pub fn Bus.close(move b: Bus) needs { Device } {
+    let Bus { handle, .. } = move b
+    let _ = Device.close_bus(handle)
+}
+
+fn transport(rc: i32) fails { Error } {
+    if rc < 0 { fail Error { name: "Transport", code: rc } }
+}
+
+fn invalid(message: str) -> Error {
+    Error { name: "InvalidArgument", message: message.clone() }
+}
+
+fn malformed() -> Error { Error { name: "InvalidReply" } }
+
+fn copy_bytes(ptr: u64, n: u64) -> Vec<u8> needs { Device } fails { Error } {
+    if n == 0 { return [] }
+    if ptr == 0 { fail malformed() }
+    let bytes = Vec.filled<u8>(n,0)
+    let _ = Device.copy(mut bytes,ptr,n)
+    bytes
+}
+
+fn copy_string(ptr: u64) -> str needs { Device } fails { Error } {
+    if ptr == 0 { fail malformed() }
+    let bytes = copy_bytes(ptr,Device.length(ptr))?
+    std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail malformed() }
+}
+
+fn c_string(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
+    std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => fail invalid("embedded NUL") }
+}
+
+@derive(Copy)
+pub struct Rgb { red: u8, green: u8, blue: u8 }
+
+enum Arg {
+    Byte { value: u8 },
+    Short { value: i16 },
+    Word { value: u16 },
+    Uint { value: u32 },
+    Long { value: u64 },
+    Bool { value: bool },
+    Text { value: str },
+    Strings { values: Vec<str> },
+    Bytes { values: Vec<u8> },
+    Pixels { values: Vec<Rgb> },
+    Fd { value: i32 }
+}
+
+@derive(Copy)
+struct Message { ptr: u64 }
+
+fn Message.close(m: Message) needs { Device } {
+    let _ = Device.drop_msg(m.ptr)
+}
+
+// Lapis One is little-endian. sd-bus reads/writes the low bytes for y/n/q/i/u/b.
+fn Message.number(m: Message, kind: i8, value: u64) needs { Device } fails { Error } {
+    let n = value
+    transport(Device.append_number(m.ptr,kind,mut n))?
+}
+
+fn Message.string(m: Message, value: str) needs { Device } fails { Error } {
+    provide { std.mem.Arena } {
+        let s = c_string(value)?
+        transport(Device.append(m.ptr,115,s.as_ptr()))?
+    }
+}
+
+fn Message.append(m: Message, arg: Arg) needs { Device } fails { Error } {
+    match arg {
+        .Byte(v) => m.number(121,v.to_u64())?
+        .Short(v) => m.number(110,v.to_u16().to_u64())?
+        .Word(v) => m.number(113,v.to_u64())?
+        .Uint(v) => m.number(117,v.to_u64())?
+        .Long(v) => m.number(116,v)?
+        .Bool(v) => m.number(98,if v { 1 } else { 0 })?
+        .Text(v) => m.string(v)?
+        .Fd(v) => {
+            let fd = v
+            transport(Device.append_fd(m.ptr,104,mut fd))?
+        }
+        .Bytes(values) => transport(Device.append_bytes(m.ptr,121,values))?
+        .Strings(values) => {
+            transport(Device.begin(m.ptr,97,c"s"))?
+            for s in values { m.string(s)? }
+            transport(Device.end(m.ptr))?
+        }
+        .Pixels(values) => {
+            transport(Device.begin(m.ptr,97,c"(yyy)"))?
+            for pixel in values {
+                transport(Device.begin(m.ptr,114,c"yyy"))?
+                m.number(121,pixel.red.to_u64())?
+                m.number(121,pixel.green.to_u64())?
+                m.number(121,pixel.blue.to_u64())?
+                transport(Device.end(m.ptr))?
+            }
+            transport(Device.end(m.ptr))?
+        }
+    }
+}
+
+struct Address {
+    dest: str = "ai.pamir.Lapis1",
+    path: str,
+    interface: str
+}
+
+fn Bus.request(b: Bus, address: Address, method: str, args: Vec<Arg>, signature: str, timeout_us: u64) -> Message needs { Device } fails { Error } {
+    let ptr: u64 = 0
+    provide { std.mem.Arena } {
+        transport(Device.create(b.handle,mut ptr,c_string(address.dest)?,
+            c_string(address.path)?,c_string(address.interface)?,c_string(method)?))?
+    }
+    let msg = Message { ptr }
+    defer msg.close()
+    for arg in args { msg.append(arg)? }
+    let reply: u64 = 0
+    let error = NativeError {}
+    defer Device.free_error(mut error)
+    let rc = Device.request(b.handle,ptr,timeout_us,mut error,mut reply)
+    if rc < 0 {
+        fail Error {
+            name: copy_string(error.name) ?? "Transport",
+            message: copy_string(error.message) ?? "",
+            code: rc
+        }
+    }
+    let result = Message { ptr: reply }
+    errdefer result.close()
+    provide { std.mem.Arena } {
+        if Device.signature(reply,c_string(signature)?) <= 0 { fail malformed() }
+    }
+    result
+}
+
+fn object_path(interface: str) -> str {
+    if interface == "GpioExpansion1" { return "/ai/pamir/Lapis1/Expander" }
+    "/ai/pamir/Lapis1/$interface"
+}
+
+fn Bus.call(b: Bus, interface: str, method: str, args: Vec<Arg>, signature: str, timeout_us: u64 = 3000000) -> Message needs { Device } fails { Error } {
+    let address = Address { path: object_path(interface), interface: "ai.pamir.Lapis1.$interface" }
+    b.request(address,method,args,signature,timeout_us)?
+}
+
+fn Bus.send(b: Bus, interface: str, method: str, args: Vec<Arg>, timeout_us: u64 = 3000000) needs { Device } fails { Error } {
+    let reply = b.call(interface,method,args,"",timeout_us)?
+    reply.close()
+}
+
+fn Bus.properties(b: Bus, interface: str) -> Message needs { Device } fails { Error } {
+    b.request(Address { path: object_path(interface), interface: "org.freedesktop.DBus.Properties" },"GetAll",
+        [.Text("ai.pamir.Lapis1.$interface")],"a{sv}",3000000)?
+}
+
+fn Bus.property(b: Bus, interface: str, name: str) -> Message needs { Device } fails { Error } {
+    let reply = b.request(Address { path: object_path(interface), interface: "org.freedesktop.DBus.Properties" },"Get",
+        [.Text("ai.pamir.Lapis1.$interface"),.Text(name.clone())],"v",3000000)?
+    errdefer reply.close()
+    reply.enter(118)?
+    reply
+}
+
+fn Message.enter(m: Message, kind: i8) needs { Device } fails { Error } {
+    if Device.enter(m.ptr,kind,0) <= 0 { fail malformed() }
+}
+
+fn Message.leave(m: Message) needs { Device } fails { Error } {
+    if Device.leave(m.ptr) < 0 { fail malformed() }
+}
+
+fn Message.more(m: Message) -> bool needs { Device } fails { Error } {
+    let end = Device.at_end(m.ptr,0)
+    if end < 0 { fail malformed() }
+    end == 0
+}
+
+fn Message.find(m: Message, name: str) -> bool needs { Device } fails { Error } {
+    if Device.rewind(m.ptr,1) < 0 { fail malformed() }
+    m.enter(97)?
+    while m.more()? {
+        m.enter(101)?
+        if m.text()? == name {
+            m.enter(118)?
+            return true
+        }
+        if Device.skip(m.ptr,c"v") <= 0 { fail malformed() }
+        m.leave()?
+    }
+    false
+}
+
+fn Message.field(m: Message, name: str) -> Message needs { Device } fails { Error } {
+    if !m.find(name)? { fail Error { name: "MissingProperty", message: name.clone() } }
+    m
+}
+
+fn Message.basic(m: Message, kind: i8) -> u64 needs { Device } fails { Error } {
+    let n: u64 = 0
+    if Device.read(m.ptr,kind,mut n) <= 0 { fail malformed() }
+    n
+}
+
+fn Message.text(m: Message) -> str needs { Device } fails { Error } { copy_string(m.basic(115)?)? }
+fn Message.path(m: Message) -> str needs { Device } fails { Error } { copy_string(m.basic(111)?)? }
+fn Message.byte(m: Message) -> u8 needs { Device } fails { Error } { m.basic(121)?.to_u8() }
+fn Message.word(m: Message) -> u16 needs { Device } fails { Error } { m.basic(113)?.to_u16() }
+fn Message.uint(m: Message) -> u32 needs { Device } fails { Error } { m.basic(117)?.to_u32() }
+fn Message.long(m: Message) -> u64 needs { Device } fails { Error } { m.basic(116)? }
+fn Message.signed(m: Message) -> i32 needs { Device } fails { Error } { m.basic(105)?.to_i32() }
+fn Message.boolean(m: Message) -> bool needs { Device } fails { Error } { m.basic(98)? != 0 }
+
+fn Message.real(m: Message) -> f64 needs { Device } fails { Error } {
+    let value: f64 = 0.0
+    if Device.read_double(m.ptr,100,mut value) <= 0 { fail malformed() }
+    value
+}
+
+fn Message.bytes(m: Message) -> Vec<u8> needs { Device } fails { Error } {
+    let ptr: u64 = 0
+    let n: u64 = 0
+    if Device.read_bytes(m.ptr,121,mut ptr,mut n) <= 0 { fail malformed() }
+    copy_bytes(ptr,n)?
+}
+
+fn Message.strings(m: Message) -> Vec<str> needs { Device } fails { Error } {
+    let values: Vec<str> = []
+    m.enter(97)?
+    while m.more()? { values.push(m.text()?) }
+    m.leave()?
+    values
+}

@@ -1,0 +1,57 @@
+#!/bin/sh
+# Build every full README program as a separate consumer of this checkout.
+# A full program is a ```blood block whose first line is `namespace example`.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/lapis-examples.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+
+mkdir "$tmp/programs" "$tmp/work" "$tmp/work/lapis" "$tmp/work/example"
+awk -v dir="$tmp/programs" '
+    !fenced && /^```blood[ \t]*$/ { fenced = 1; first = 1; next }
+    fenced && /^```[ \t]*$/ { fenced = 0; if (out) close(out); out = ""; next }
+    fenced && first { first = 0; if ($0 == "namespace example") out = dir "/" ++n ".blood" }
+    out { print > out }
+    END { if (fenced) { print "README.md: unclosed blood block" > "/dev/stderr"; exit 1 } }
+' "$root/README.md"
+
+# Only a workspace root may pin the toolchain, so move the pin there.
+cp "$root"/*.blood "$tmp/work/lapis/"
+sed '/^ *toolchain:/d' "$root/package.blood" > "$tmp/work/lapis/package.blood"
+{
+    echo 'Workspace {'
+    echo '    members: ["lapis", "example"]'
+    sed -n '/^ *toolchain:/p' "$root/package.blood"
+    echo '}'
+} > "$tmp/work/workspace.blood"
+cat > "$tmp/work/example/package.blood" <<'EOF'
+Package {
+    name: "example"
+    deps: [Dep { name: "lapis", source: .Path { path: "../lapis" }, allow_ffi: true, caps: [.Process] }]
+}
+EOF
+
+cd "$tmp/work"
+count=0
+failed=0
+for program in "$tmp"/programs/*.blood; do
+    [ -f "$program" ] || continue
+    count=$((count + 1))
+    name=$(basename "$program" .blood)
+    cp "$program" example/example.blood
+    if BLOOD_CPU=generic blood --db "$tmp/db" build example.main --target linux-arm64 --emit ir --offline -o "$tmp/ir-$name"; then
+        echo "README example $name: ok"
+    else
+        echo "README example $name: FAILED" >&2
+        failed=$((failed + 1))
+    fi
+done
+
+if [ "$count" -eq 0 ]; then
+    echo "README.md has no blood program starting with 'namespace example'" >&2
+    exit 1
+fi
+echo "$((count - failed)) of $count README examples build"
+[ "$failed" -eq 0 ]

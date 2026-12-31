@@ -1,0 +1,119 @@
+namespace lapis
+
+pub struct Audio {
+    volume: u8, muted: bool, mic_muted: bool,
+    selected_sink: str, selected_source: str, active_sink: str, active_source: str,
+    dp0_card_index: i32, xu316_card_index: i32
+}
+
+pub fn Bus.audio(b: Bus) -> Audio needs { Device } fails { Error } {
+    let m = b.properties("Audio")?
+    defer m.close()
+    Audio {
+        volume: m.field("Volume")?.byte()?, muted: m.field("Muted")?.boolean()?,
+        mic_muted: m.field("MicMuted")?.boolean()?, selected_sink: m.field("SelectedSink")?.text()?,
+        selected_source: m.field("SelectedSource")?.text()?, active_sink: m.field("ActiveSink")?.text()?,
+        active_source: m.field("ActiveSource")?.text()?, dp0_card_index: m.field("Dp0SoundCardIndex")?.signed()?,
+        xu316_card_index: m.field("Xu316CardIndex")?.signed()?
+    }
+}
+
+/// A fresh read. The volume in audio() may be cached.
+pub fn Bus.get_volume(b: Bus) -> u8 needs { Device } fails { Error } {
+    let m = b.call("Audio","GetVolume",[],"y")?
+    defer m.close()
+    m.byte()?
+}
+
+pub fn Bus.set_volume(b: Bus, level: u8) needs { Device } fails { Error } {
+    b.send("Audio","SetVolume",[.Byte(level)])?
+}
+
+pub fn Bus.set_mute(b: Bus, muted: bool) needs { Device } fails { Error } {
+    b.send("Audio","SetMute",[.Bool(muted)])?
+}
+
+pub fn Bus.set_mic_muted(b: Bus, muted: bool) needs { Device } fails { Error } {
+    b.send("Audio","SetMicMuted",[.Bool(muted)])?
+}
+
+fn active_route(name: str) -> bool {
+    name == "Builtin" || name == "Bluetooth" || name == "Display"
+}
+
+pub fn Bus.select_sink(b: Bus, name: str) needs { Device } fails { Error } {
+    if !active_route(name) && name != "Auto" { fail invalid("audio sink") }
+    b.send("Audio","SelectSink",[.Text(name.clone())])?
+}
+
+pub fn Bus.select_source(b: Bus, name: str) needs { Device } fails { Error } {
+    if !active_route(name) && name != "Auto" { fail invalid("audio source") }
+    b.send("Audio","SelectSource",[.Text(name.clone())])?
+}
+
+/// Start capture only if the requested source is active and unmuted.
+pub fn Bus.open_mic(b: Bus, source: str) -> Mic needs { Device } fails { Error } {
+    let state = b.audio()?
+    if state.mic_muted || !active_route(source) || state.active_source != source {
+        fail Error { name: "SourceUnavailable" }
+    }
+    Mic.open() catch { Problem {} => fail Error { name: "PipelineFailed" } }
+}
+
+/// PipeWire playback of the same 16 kHz, mono S16LE PCM that Mic.pull returns.
+pub linear struct Speaker { priv pipe: u64, priv source: u64, priv bus: u64 }
+
+pub fn Speaker.open() -> Speaker needs { Device } fails { Problem } {
+    Device.init(0,0)
+    let pipe = Device.pipeline(c"appsrc name=pcm format=time caps=audio/x-raw,format=S16LE,rate=16000,channels=1,layout=interleaved ! audioconvert ! audioresample ! pulsesink server=unix:/run/lapis-audio/pulse",0)
+    if pipe == 0 { fail Problem {} }
+    let source = Device.lookup(pipe,c"pcm")
+    let bus = Device.gst_bus(pipe)
+    let s = Speaker { pipe, source, bus }
+    if source == 0 || bus == 0 || Device.state(pipe,4) == 0 {
+        s.close()
+        fail Problem {}
+    }
+    s
+}
+
+fn check_audio(bus: u64) needs { Device } fails { Problem } {
+    let error = Device.gst_pop(bus,0,2)
+    if error != 0 {
+        Device.gst_drop(error)
+        fail Problem {}
+    }
+}
+
+/// False means backpressure. Retry this chunk after queued audio drains.
+pub fn Speaker.push(s: Speaker, pcm: [u8]) -> bool needs { Device } fails { Problem } {
+    if pcm.is_empty() || pcm.len() % 2 != 0 || pcm.len() > 64000 { fail Problem {} }
+    check_audio(s.bus)?
+    if Device.queued(s.source) + pcm.len() > 64000 { return false }
+    let buf = Device.allocate(0,pcm.len(),0)
+    if buf == 0 { fail Problem {} }
+    if Device.fill(buf,0,pcm) != pcm.len() {
+        Device.free_buffer(buf)
+        fail Problem {}
+    }
+    // push_buffer takes ownership even when it fails.
+    if Device.push_buffer(s.source,buf) != 0 { fail Problem {} }
+    true
+}
+
+/// End the stream and wait for playback to drain. Always close afterward.
+pub fn Speaker.finish(s: Speaker, timeout_ns: u64) needs { Device } fails { Problem } {
+    if Device.eos(s.source) != 0 { fail Problem {} }
+    let msg = Device.gst_pop(s.bus,timeout_ns,3)
+    if msg == 0 { fail Problem {} }
+    defer Device.gst_drop(msg)
+    if Device.gst_named(msg,c"GstMessageError") != 0 { fail Problem {} }
+}
+
+pub fn Speaker.close(move s: Speaker) needs { Device } {
+    let Speaker { pipe, source, bus } = move s
+    let _ = Device.state(pipe,1)
+    if source != 0 { Device.release(source) }
+    if bus != 0 { Device.release(bus) }
+    Device.release(pipe)
+}
